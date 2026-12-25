@@ -20,6 +20,8 @@ mod meet;
 mod net;
 mod node;
 pub use node::{Node, Options as NodeOptions};
+#[cfg(feature = "embedded")]
+pub mod embedded;
 #[cfg_attr(unix, path = "unix/pipe.rs")]
 mod pipe;
 mod proto;

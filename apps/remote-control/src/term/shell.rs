@@ -13,7 +13,6 @@ use super::{
 };
 use crate::{
     i18n::{is_en, tr},
-    net,
 };
 
 /// This console in raw VT mode while the shell runs; the old modes come back when dropped.
@@ -404,8 +403,15 @@ fn ensure_console() {}
 /// `remote-control shell`: PowerShell there, in this console window. A
 /// failure stays on screen until a key, since the window closes after.
 pub fn shell(device: &str) -> Result<i32> {
-    crate::i18n::init_from_key(&net::default_key_path());
+    #[cfg(feature = "embedded")]
+    crate::embedded::init_language();
+    #[cfg(not(feature = "embedded"))]
+    crate::i18n::init_from_key(&crate::net::default_key_path());
     ensure_console();
+    #[cfg(feature = "embedded")]
+    if crate::embedded::active() {
+        return shell_inner(device);
+    }
     let r = shell_inner(device);
     if let Err(e) = &r {
         eprintln!("\r\n{e:#}\r\n{}", tr("按回车关闭", "Press Enter to close"));

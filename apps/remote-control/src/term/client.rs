@@ -14,6 +14,10 @@ use crate::{
 
 /// One request to the running node; its answer without the `ok`.
 fn ask(req: &str) -> Result<String> {
+    #[cfg(feature = "embedded")]
+    if let Some(reply) = crate::embedded::ask(req) {
+        return reply;
+    }
     #[cfg(not(win_mac_desktop))]
     let a = node::call(req).map_err(|e| anyhow!("cannot contact the local node (start remote-control host): {e:#}"))?;
     #[cfg(windows)]

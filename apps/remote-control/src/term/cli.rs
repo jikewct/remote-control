@@ -122,6 +122,9 @@ pub fn truncate_output(bytes: &[u8], max_bytes: usize) -> (Vec<u8>, bool) {
 /// `remote-control exec`: runs one command/script on `device` with full v2 agent options.
 pub fn exec_with_opts(device: &str, command: &str, opts: ExecCliOpts) -> Result<i32> {
     use std::io::IsTerminal;
+    #[cfg(feature = "embedded")]
+    crate::embedded::init_language();
+    #[cfg(not(feature = "embedded"))]
     crate::i18n::init_from_key(&net::default_key_path());
 
     // Resolve script body from --file, --stdin, or inline command argument.
