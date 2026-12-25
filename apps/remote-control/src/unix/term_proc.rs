@@ -24,7 +24,7 @@ use crate::macsys::home_dir;
 #[cfg(target_os = "linux")]
 use crate::service::home_dir;
 
-#[cfg(all(target_os = "linux", not(feature = "desktop")))]
+#[cfg(not(feature = "desktop"))]
 pub fn env_state() -> &'static str {
     "headless"
 }
@@ -34,7 +34,7 @@ pub fn env_state() -> &'static str {
     if crate::host::Display::current().is_ok() { "desktop" } else { "headless" }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "desktop"))]
 pub fn env_state() -> &'static str {
     if crate::desktop::user_desktop_shown() { "desktop" } else { "locked" }
 }

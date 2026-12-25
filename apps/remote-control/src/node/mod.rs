@@ -102,6 +102,39 @@ pub struct Options {
     pub manage_vdisplays: bool,
 }
 
+impl Options {
+    /// Options for an embedded node without LAN discovery or display management.
+    /// Relay policy is read from settings.txt beside the supplied device key.
+    pub fn headless(key: PathBuf) -> Self {
+        #[cfg(win_mac_desktop)]
+        let mut opts = host::HostArgs::defaults().node_options(false);
+        #[cfg(not(win_mac_desktop))]
+        let mut opts = Self { key: PathBuf::new(), service: false, allow: Vec::new(), lan: false };
+        opts.key = key;
+        opts.lan = false;
+        #[cfg(win_mac_desktop)]
+        { opts.manage_vdisplays = false; }
+        opts
+    }
+}
+
+impl Node {
+    /// Identity authenticated by the node's endpoint.
+    pub fn id(&self) -> EndpointId {
+        self.sh.me
+    }
+
+    /// Socket addresses currently bound by the node's endpoint.
+    pub fn bound_sockets(&self) -> Vec<SocketAddr> {
+        self.sh.ep().bound_sockets()
+    }
+
+    /// Whether the current endpoint has completed or begun closing.
+    pub fn is_closed(&self) -> bool {
+        self.sh.ep().is_closed()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Met {
     Lan,

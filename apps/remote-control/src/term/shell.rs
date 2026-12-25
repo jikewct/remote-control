@@ -257,7 +257,7 @@ pub fn open_window(id: iroh::EndpointId, _name: &str) -> Result<()> {
 }
 
 /// macOS: a Terminal window with `remote-control shell` to `id`.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "desktop"))]
 pub fn open_window(id: iroh::EndpointId, _name: &str) -> Result<()> {
     use std::process::Stdio;
     let exe = crate::install::live_exe()?;

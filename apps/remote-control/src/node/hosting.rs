@@ -810,7 +810,7 @@ async fn accept_text(sh: &Shared, conn: &Connection, peer: EndpointId, text: Str
     let preview: String = text.chars().take(120).map(|c| if c.is_control() { ' ' } else { c }).collect();
     let (grant, from) = admit_files(sh, conn, peer, Some(&preview)).await.map_err(|_| 403u16)?;
     // Consented text must not be cut by this peer's lock-on-disconnect before it is published.
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "desktop"))]
     let _file_session = sh.privacy.file_session(&peer.to_string());
     text_available(sh).await.map_err(|_| 403u16)?;
     // text_available just checked the live Linux session, including for Own.
@@ -921,7 +921,7 @@ pub(super) async fn serve_files(sh: Arc<Shared>, conn: Connection) {
         Err(code) => return reject(peer, code, "file permission refused"),
     };
     // Only an admitted upload postpones this peer's lock-on-disconnect: locking would cut it.
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "desktop"))]
     let _file_session = sh.privacy.file_session(&peer.to_string());
     let node = sh.clone();
     let access = async move || {

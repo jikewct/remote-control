@@ -318,7 +318,7 @@ impl Node {
         } else {
             None
         };
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", feature = "desktop"))]
         let vdisplay = opts.manage_vdisplays.then(|| {
             crate::vdisplay::VirtualDisplayManager::new(
                 me.to_string(),
@@ -429,7 +429,6 @@ impl Node {
     }
 
 
-    #[cfg(any(test, feature = "desktop"))]
     /// Goes offline for good (the service takes over): sessions end, the
     /// endpoint closes, the device key is free for another process.
     pub async fn stop(&self) {
@@ -554,7 +553,7 @@ impl Node {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "desktop"))]
     fn shutdown_displays(&self, os_shutdown: bool, keep_persistent: bool) {
         let restore = self.sh.privacy.shutdown(os_shutdown);
         shutdown_displays_after_privacy(restore, || {
@@ -749,7 +748,7 @@ async fn resume_loop(sh: Arc<Shared>, v6_wake: Arc<Notify>) {
         sh.fallback_wake.notify_one();
         sh.guests_wake.notify_one();
         sh.changed();
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", feature = "desktop"))]
         if let Some(vd) = sh.vdisplay.clone() {
             let sh_vd = sh.clone();
             tokio::spawn(async move {
