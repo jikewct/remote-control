@@ -202,6 +202,11 @@ pub fn open_for_session() {
     let session = crate::view::local().terminal.get().cloned();
     #[cfg(unix)]
     let session = SESSION.lock().unwrap().clone();
+    #[cfg(feature = "embedded")]
+    if let Some((id, _)) = session.as_ref() && crate::embedded::viewer_key().is_some() {
+        if let Err(error) = crate::embedded::open_terminal(*id) { crate::log!("terminal window: {error:#}"); }
+        return;
+    }
     if let Some((id, name)) = session
         && let Err(e) = open_window(id, &name)
     {

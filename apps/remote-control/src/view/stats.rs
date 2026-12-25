@@ -168,6 +168,10 @@ impl DirectReport {
         #[cfg(windows)]
         let source = local().node.get().cloned();
         self.pending = std::thread::Builder::new().name("view-direct-seen".into()).spawn(crate::session_log::worker(move || {
+            #[cfg(feature = "embedded")]
+            if let Some(reply) = crate::embedded::viewer_reply(&req) {
+                return (addr, reply.is_ok_and(|reply| reply == "ok\t"));
+            }
             #[cfg(windows)]
             let reply = if let Some(source) = source {
                 source.local_reply(&req)

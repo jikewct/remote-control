@@ -18,8 +18,10 @@ use super::{
 };
 use crate::{
     i18n::{is_en, tr},
-    net, term_proc,
+    term_proc,
 };
+#[cfg(not(feature = "embedded"))]
+use crate::net;
 
 pub const EXEC_HELP: &str = "\
 Runs a command on a remote device (Unix login shell or Windows PowerShell by default)
@@ -338,6 +340,9 @@ pub(super) fn remote_side(s: &str) -> Option<(&str, &str)> {
 
 /// `remote-control cp`: one side is `device:path`. A folder goes with everything in it.
 pub fn cp_with_opts(from: &str, to: &str, opts: CpCliOpts) -> Result<()> {
+    #[cfg(feature = "embedded")]
+    crate::embedded::init_language();
+    #[cfg(not(feature = "embedded"))]
     crate::i18n::init_from_key(&net::default_key_path());
     let (what, device, remote, local) = match (remote_side(from), remote_side(to)) {
         (None, Some((d, p))) => (What::Put, d, p, from),
@@ -429,6 +434,9 @@ pub fn cp_with_opts(from: &str, to: &str, opts: CpCliOpts) -> Result<()> {
 
 /// Executes one `GuiReq` on `device` over the pooled `rc/term/1` connection.
 fn gui_call(device: &str, req: &GuiReq) -> Result<(serde_json::Value, Vec<u8>)> {
+    #[cfg(feature = "embedded")]
+    crate::embedded::init_language();
+    #[cfg(not(feature = "embedded"))]
     crate::i18n::init_from_key(&net::default_key_path());
     let payload = serde_json::to_string(req)?;
     let rt = runtime()?;

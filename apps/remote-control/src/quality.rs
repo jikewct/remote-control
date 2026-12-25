@@ -227,6 +227,8 @@ impl Choice {
 }
 
 fn path() -> PathBuf {
+    #[cfg(feature = "embedded")]
+    if let Some(key) = crate::embedded::viewer_key() { return key.with_file_name("quality.txt"); }
     crate::net::default_key_path().with_file_name("quality.txt")
 }
 

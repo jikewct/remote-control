@@ -158,6 +158,34 @@ pub struct ViewArgs {
     sim_burst: f64,
 }
 
+#[cfg(feature = "embedded")]
+#[derive(clap::Parser)]
+pub struct EmbeddedView {
+    #[command(flatten)]
+    args: ViewArgs,
+}
+
+#[cfg(feature = "embedded")]
+impl EmbeddedView {
+    pub fn key(&self) -> Result<&std::path::Path> {
+        self.args.key.as_deref().ok_or_else(|| anyhow!("embedded view requires --key"))
+    }
+
+    /// A standalone viewer owns the main thread and its own Tokio runtime.
+    pub fn run(mut self, request: crate::embedded::NodeRequest) -> Result<()> {
+        let key = self.key()?.to_owned();
+        let reply = request(&format!("dial\t{}", self.args.id))?;
+        let plan = parse_dial_reply(&reply).ok_or_else(|| anyhow!("local node did not return a route"))?;
+        self.args.addr.extend(plan.addrs);
+        self.args.via.extend(plan.via);
+        self.args.relay.extend(plan.own);
+        self.args.no_public |= !plan.public;
+        crate::embedded::set_viewer(key, request)?;
+        crate::setup_process();
+        run(self.args)
+    }
+}
+
 #[cfg(windows)]
 impl ViewArgs {
     /// Direct typed constructor for in-process lobby launches without argv serialization.
@@ -867,6 +895,8 @@ fn lobby_popout(spec: Arc<DetachSpec>, issuer: EndpointId) -> Result<(DialPlan, 
         let result = (|| {
             let wait = Duration::from_millis(500);
             let ask = |request: &str| {
+                #[cfg(feature = "embedded")]
+                if let Some(reply) = crate::embedded::viewer_reply(request) { return reply; }
                 #[cfg(windows)]
                 if let Some(source) = local().node.get() { return source.local_reply(request); }
                 crate::node::call_here_with_wait(request, wait)
@@ -915,6 +945,8 @@ fn detach_in(display: &str, label: &str, private_grant: Option<&str>, cancelled:
         "--key".into(),
         spec.key.display().to_string(),
     ];
+    #[cfg(feature = "embedded")]
+    if crate::embedded::viewer_key().is_some() { args[0] = "__rc-view".into(); }
     args.extend(["--parent".into(), window::this_window().to_string(), "--popout-pipe".into()]);
     if private_grant.is_some() { args.push("--private-display".into()); }
     if spec.read_only || !window::input() {

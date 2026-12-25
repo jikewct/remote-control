@@ -274,6 +274,8 @@ async fn local_node_reply(req: String) -> Option<String> {
     tokio::time::timeout(
         Duration::from_millis(500),
         tokio::task::spawn_blocking(crate::session_log::worker(move || {
+            #[cfg(feature = "embedded")]
+            if let Some(reply) = crate::embedded::viewer_reply(&req) { return reply; }
             #[cfg(windows)]
             if let Some(source) = local().node.get() { return source.local_reply(&req); }
             crate::node::call_here_with_wait(&req, Duration::from_millis(250))
@@ -468,6 +470,8 @@ fn run_core(a: &ViewArgs, #[cfg(windows)] input: Option<(crate::lobby::ViewerSou
     let from_lobby = source.is_some() || a.proof_stdin;
     #[cfg(not(windows))]
     let from_lobby = a.proof_stdin;
+    #[cfg(feature = "embedded")]
+    let from_lobby = from_lobby || crate::embedded::viewer_key().is_some();
     #[cfg(windows)]
     let in_process = source.is_some();
     #[cfg(not(windows))]

@@ -157,6 +157,8 @@ fn parse_line(line: &str) -> Option<(&str, AudioCfg, u8)> {
 }
 
 fn path() -> PathBuf {
+    #[cfg(feature = "embedded")]
+    if let Some(key) = crate::embedded::viewer_key() { return key.with_file_name("audio.txt"); }
     crate::net::default_key_path().with_file_name("audio.txt")
 }
 
