@@ -16,6 +16,8 @@ mod shell;
 #[cfg(any(test, feature = "desktop"))]
 mod skill;
 
+#[cfg(feature = "embedded")]
+pub use cli::{ExecResult, capture_exec};
 pub use cli::{CP_HELP, CpCliOpts, EXEC_HELP, ExecCliOpts, cp_with_opts, exec_with_opts, shot, ui, windows};
 pub use gui::{GuiReq, format_ui_tree};
 #[cfg(feature = "desktop")]

@@ -170,7 +170,7 @@ impl Transport {
 /// Attempts to open a pooled stream through the local running node's loopback proxy.
 /// Returns `Ok(None)` when the local node is an older version without proxy support
 /// or pooling is disabled via `RC_NO_POOL=1`.
-async fn try_connect_pooled(id: iroh::EndpointId, open: &Open) -> Result<Option<Transport>> {
+async fn try_connect_pooled(id: iroh::EndpointId, open: &Open, console: bool) -> Result<Option<Transport>> {
     use tokio::io::AsyncWriteExt;
     if std::env::var("RC_NO_POOL").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         || std::env::var_os("RC_TEST_ADDR").is_some()
@@ -202,7 +202,7 @@ async fn try_connect_pooled(id: iroh::EndpointId, open: &Open) -> Result<Option<
                 return Ok(Some(Transport::Pooled(PooledSession { send, recv, is_v2 })));
             }
             // `\r`: the shell's console is raw (no carriage return at a line end).
-            Ok(Some((WAITING, _))) => eprintln!(
+            Ok(Some((WAITING, _))) if console => eprintln!(
                 "{}\r",
                 tr(
                     "等对方在弹窗里点【允许】……",
@@ -219,10 +219,14 @@ async fn try_connect_pooled(id: iroh::EndpointId, open: &Open) -> Result<Option<
 
 /// Connects via the local node's connection pool if available, else falls back to a direct connection.
 pub async fn connect_session(id: iroh::EndpointId, open: Open) -> Result<Transport> {
-    if let Some(t) = try_connect_pooled(id, &open).await? {
+    open_session(id, open, true).await
+}
+
+pub(super) async fn open_session(id: iroh::EndpointId, open: Open, console: bool) -> Result<Transport> {
+    if let Some(t) = try_connect_pooled(id, &open, console).await? {
         return Ok(t);
     }
-    Ok(Transport::Direct(connect(id, open).await?))
+    Ok(Transport::Direct(connect_direct(id, open, console).await?))
 }
 
 /// Ends the connection so the host learns at once, not at the idle timeout.
@@ -303,7 +307,11 @@ fn bye_on_console_exit(conn: &Connection, ep: &iroh::Endpoint) {
 }
 
 /// Connects to `id` with a session key of its own (and the node's proof for it), as a session window does, and opens `open`.
-pub async fn connect(id: iroh::EndpointId, mut open: Open) -> Result<Session> {
+pub async fn connect(id: iroh::EndpointId, open: Open) -> Result<Session> {
+    connect_direct(id, open, true).await
+}
+
+async fn connect_direct(id: iroh::EndpointId, mut open: Open, console: bool) -> Result<Session> {
     use std::time::Duration;
     let dial = ask(&format!("dial\t{id}"))?;
     let f: Vec<&str> = dial.split('\t').collect();
@@ -354,7 +362,7 @@ pub async fn connect(id: iroh::EndpointId, mut open: Open) -> Result<Session> {
             )
         ),
     };
-    bye_on_console_exit(&conn, &ep);
+    if console { bye_on_console_exit(&conn, &ep); }
     let refused = |conn: &Connection, e: &dyn std::fmt::Display| match conn.close_reason() {
         Some(iroh::endpoint::ConnectionError::ApplicationClosed(c)) => anyhow!("{}", crate::net::close_text(c.error_code.into_inner() as u32)),
         _ => anyhow!("{}{e}", tr("连接断开：", "Connection lost: ")),
@@ -369,7 +377,7 @@ pub async fn connect(id: iroh::EndpointId, mut open: Open) -> Result<Session> {
                 return Ok(Session { ep, conn, send, recv, is_v2 });
             }
             // `\r`: the shell's console is raw (no carriage return at a line end).
-            Ok(Some((WAITING, _))) => eprintln!(
+            Ok(Some((WAITING, _))) if console => eprintln!(
                 "{}\r",
                 tr(
                     "等对方在弹窗里点【允许】……",

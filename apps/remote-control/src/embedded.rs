@@ -7,7 +7,7 @@ use std::{
     sync::Arc,
 };
 
-pub use crate::term::{CpCliOpts, ExecCliOpts, GuiReq, ShellKind};
+pub use crate::term::{CpCliOpts, ExecCliOpts, ExecResult, GuiReq, ShellKind};
 pub use iroh::EndpointId;
 
 pub type NodeRequest = Arc<dyn Fn(&str) -> Result<String> + Send + Sync>;
@@ -113,6 +113,23 @@ pub fn exec(
 ) -> Result<i32> {
     scoped(key, request, || {
         crate::term::exec_with_opts(device, command, options)
+    })
+}
+
+/// Execute without reading stdin, installing console handlers or printing output.
+/// The caller runs this synchronous adapter on a blocking thread.
+pub fn capture_exec(
+    key: &Path,
+    request: NodeRequest,
+    device: EndpointId,
+    command: &str,
+    options: ExecCliOpts,
+) -> Result<ExecResult> {
+    if command.trim().is_empty() || options.detach || options.stdin_script || options.script_file.is_some() {
+        bail!("capture_exec requires a non-empty foreground command");
+    }
+    scoped(key, request, || {
+        crate::term::capture_exec(&device.to_string(), command, options)
     })
 }
 

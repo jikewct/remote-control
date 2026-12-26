@@ -93,37 +93,110 @@ pub struct CpCliOpts {
     pub admin: bool,
 }
 
-/// Truncates UTF-8 (or arbitrary) output keeping head (40%) and tail (60%) cleanly
-/// aligned on UTF-8 char boundaries when `bytes.len() > max_bytes`.
+/// Keep a bounded head and rolling tail even when a peer streams gigabytes.
+/// One extra byte after the head tells us whether the split cuts a UTF-8 character.
+struct Capture {
+    limit: usize,
+    total: usize,
+    head: Vec<u8>,
+    tail: std::collections::VecDeque<u8>,
+}
+
+impl Capture {
+    fn new(limit: usize) -> Self {
+        Self { limit, total: 0, head: Vec::new(), tail: Default::default() }
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        self.total = self.total.saturating_add(bytes.len());
+        if self.limit == 0 {
+            self.head.extend_from_slice(bytes);
+            return;
+        }
+        let split = self.limit / 5 * 2 + self.limit % 5 * 2 / 5;
+        let take = (split + 1 - self.head.len()).min(bytes.len());
+        self.head.extend_from_slice(&bytes[..take]);
+        let rest = &bytes[take..];
+        let keep = self.limit - split;
+        let rest = &rest[rest.len().saturating_sub(keep)..];
+        let discard = (self.tail.len() + rest.len()).saturating_sub(keep);
+        self.tail.drain(..discard);
+        self.tail.extend(rest);
+    }
+
+    fn finish(mut self) -> (Vec<u8>, bool) {
+        let truncated = self.limit > 0 && self.total > self.limit;
+        if truncated {
+            let mut end = self.head.len() - 1;
+            while end > 0 && self.head[end] & 0xc0 == 0x80 {
+                end -= 1;
+            }
+            self.head.truncate(end);
+            while self.tail.front().is_some_and(|b| b & 0xc0 == 0x80) {
+                self.tail.pop_front();
+            }
+            let omitted = self.total - end - self.tail.len();
+            self.head.extend_from_slice(format!("\n[... truncated {omitted} bytes ...]\n").as_bytes());
+        }
+        self.head.extend(self.tail);
+        (self.head, truncated)
+    }
+}
+
+#[cfg(test)]
 pub fn truncate_output(bytes: &[u8], max_bytes: usize) -> (Vec<u8>, bool) {
-    if max_bytes == 0 || bytes.len() <= max_bytes {
-        return (bytes.to_vec(), false);
+    let mut capture = Capture::new(max_bytes);
+    for chunk in bytes.chunks(13) {
+        capture.push(chunk);
     }
-    let head_target = (max_bytes * 2) / 5;
-    let tail_target = max_bytes - head_target;
-    let mut head_end = head_target.min(bytes.len());
-    while head_end > 0 && (bytes[head_end] & 0b1100_0000) == 0b1000_0000 {
-        head_end -= 1;
+    capture.finish()
+}
+
+/// Captured command output, independent of CLI rendering and process stdio.
+#[derive(Debug, serde::Serialize)]
+pub struct ExecResult {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub timed_out: bool,
+    pub truncated: bool,
+    pub duration_ms: u64,
+}
+
+struct RawOutput {
+    code: i32,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    timed_out: bool,
+    truncated: bool,
+    duration_ms: u64,
+}
+
+impl RawOutput {
+    fn into_result(self) -> ExecResult {
+        ExecResult {
+            exit_code: self.code,
+            stdout: String::from_utf8_lossy(&self.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&self.stderr).into_owned(),
+            timed_out: self.timed_out,
+            truncated: self.truncated,
+            duration_ms: self.duration_ms,
+        }
     }
-    let mut tail_start = bytes.len().saturating_sub(tail_target);
-    while tail_start < bytes.len() && (bytes[tail_start] & 0b1100_0000) == 0b1000_0000 {
-        tail_start += 1;
-    }
-    if tail_start <= head_end {
-        return (bytes.to_vec(), false);
-    }
-    let omitted = tail_start - head_end;
-    let marker = format!("\n[... truncated {omitted} bytes ...]\n");
-    let mut out = Vec::with_capacity(head_end + marker.len() + (bytes.len() - tail_start));
-    out.extend_from_slice(&bytes[..head_end]);
-    out.extend_from_slice(marker.as_bytes());
-    out.extend_from_slice(&bytes[tail_start..]);
-    (out, true)
+}
+
+#[cfg(feature = "embedded")]
+pub fn capture_exec(device: &str, command: &str, opts: ExecCliOpts) -> Result<ExecResult> {
+    let (inline, script) = if command.len() > 8_000 {
+        (String::new(), Some(command.to_owned()))
+    } else {
+        (command.to_owned(), None)
+    };
+    Ok(run_exec(device, inline, script, &opts, false)?.into_result())
 }
 
 /// `remote-control exec`: runs one command/script on `device` with full v2 agent options.
 pub fn exec_with_opts(device: &str, command: &str, opts: ExecCliOpts) -> Result<i32> {
-    use std::io::IsTerminal;
     #[cfg(feature = "embedded")]
     crate::embedded::init_language();
     #[cfg(not(feature = "embedded"))]
@@ -150,6 +223,58 @@ pub fn exec_with_opts(device: &str, command: &str, opts: ExecCliOpts) -> Result<
         bail!("{}", tr("请提供要执行的命令，或使用 --stdin / --file 传入脚本", "provide a command, or pass a script via --stdin / --file"));
     }
 
+    let output = run_exec(device, inline_cmd, script_body, &opts, true)?;
+    let code = output.code;
+    if opts.json {
+        let mut obj = serde_json::to_value(output.into_result())?;
+        if opts.detach {
+            let text = obj["stdout"].as_str().unwrap_or_default();
+            let mut pid: Option<u32> = None;
+            let mut log: Option<String> = None;
+            for line in text.lines() {
+                if let Some(v) = line.strip_prefix("pid=") {
+                    pid = v.trim().parse().ok();
+                } else if let Some(v) = line.strip_prefix("log=") {
+                    log = Some(v.trim().to_string());
+                }
+            }
+            obj["pid"] = serde_json::json!(pid);
+            obj["log"] = serde_json::json!(log);
+        }
+        println!("{}", serde_json::to_string(&obj)?);
+    } else {
+        if opts.max_output > 0 {
+            if !output.stdout.is_empty() {
+                let mut o = std::io::stdout().lock();
+                o.write_all(&output.stdout)?;
+                o.flush()?;
+            }
+            if !output.stderr.is_empty() {
+                std::io::stderr().lock().write_all(&output.stderr)?;
+            }
+        }
+        if output.timed_out {
+            eprintln!(
+                "{}",
+                if is_en() {
+                    format!("remote-control: command timed out after {}s (exit 124)", opts.timeout_secs)
+                } else {
+                    format!("remote-control: 命令执行超时（{} 秒，退出码 124）", opts.timeout_secs)
+                }
+            );
+        }
+    }
+    Ok(code)
+}
+
+fn run_exec(
+    device: &str,
+    inline_cmd: String,
+    script_body: Option<String>,
+    opts: &ExecCliOpts,
+    console: bool,
+) -> Result<RawOutput> {
+    use std::io::IsTerminal;
     let mut flags = 0u16;
     if script_body.is_some() {
         flags |= FLAG_SCRIPT_STDIN;
@@ -162,7 +287,11 @@ pub fn exec_with_opts(device: &str, command: &str, opts: ExecCliOpts) -> Result<
     }
     let timeout_ms = opts.timeout_secs.saturating_mul(1000).min(u32::MAX as u64) as u32;
 
-    let rt = runtime()?;
+    let rt = if console {
+        runtime()?
+    } else {
+        tokio::runtime::Builder::new_current_thread().enable_all().build()?
+    };
     let started = std::time::Instant::now();
     rt.block_on(async {
         let (id, _) = find(device)?;
@@ -172,7 +301,7 @@ pub fn exec_with_opts(device: &str, command: &str, opts: ExecCliOpts) -> Result<
         open.timeout_ms = timeout_ms;
         let requires_v2 = open.requires_v2();
 
-        let mut tr_conn = connect_session(id, open).await?;
+        let mut tr_conn = super::client::open_session(id, open, console).await?;
         if requires_v2 && !tr_conn.is_v2() {
             tr_conn.close().await;
             bail!(
@@ -198,7 +327,7 @@ pub fn exec_with_opts(device: &str, command: &str, opts: ExecCliOpts) -> Result<
         }
 
         // Forward piped stdin only when stdin wasn't already consumed as the script body.
-        let forward_stdin = !opts.stdin_script && !opts.detach && !std::io::stdin().is_terminal();
+        let forward_stdin = console && !opts.stdin_script && !opts.detach && !std::io::stdin().is_terminal();
         if !forward_stdin {
             tr_conn.write_frame(INPUT_END, &[]).await?;
             tr_conn.finish_send().await;
@@ -213,14 +342,14 @@ pub fn exec_with_opts(device: &str, command: &str, opts: ExecCliOpts) -> Result<
             tr_conn.finish_send().await;
         }
 
-        let buffered = opts.json || opts.max_output > 0;
-        let mut out_buf: Vec<u8> = Vec::new();
-        let mut err_buf: Vec<u8> = Vec::new();
+        let buffered = !console || opts.json || opts.max_output > 0;
+        let mut out_buf = Capture::new(opts.max_output);
+        let mut err_buf = Capture::new(opts.max_output);
         let mut timed_out = false;
 
         // Client-side safety-net timeout (host enforces exact timeout_ms; client adds 3s grace).
         let client_deadline = if opts.timeout_secs > 0 && !opts.detach {
-            Some(tokio::time::Instant::now() + std::time::Duration::from_secs(opts.timeout_secs + 3))
+            Some(tokio::time::Instant::now() + std::time::Duration::from_millis(u64::from(timeout_ms) + 3_000))
         } else {
             None
         };
@@ -240,7 +369,7 @@ pub fn exec_with_opts(device: &str, command: &str, opts: ExecCliOpts) -> Result<
             match next_frame {
                 Ok(Some((OUTPUT, b))) => {
                     if buffered {
-                        out_buf.extend_from_slice(&b);
+                        out_buf.push(&b);
                     } else {
                         let mut o = std::io::stdout().lock();
                         o.write_all(&b)?;
@@ -249,7 +378,7 @@ pub fn exec_with_opts(device: &str, command: &str, opts: ExecCliOpts) -> Result<
                 }
                 Ok(Some((STDERR, b))) => {
                     if buffered {
-                        err_buf.extend_from_slice(&b);
+                        err_buf.push(&b);
                     } else {
                         std::io::stderr().lock().write_all(&b)?;
                     }
@@ -271,64 +400,13 @@ pub fn exec_with_opts(device: &str, command: &str, opts: ExecCliOpts) -> Result<
 
         tr_conn.close().await;
 
-        let (final_out, out_trunc) = if opts.max_output > 0 {
-            truncate_output(&out_buf, opts.max_output)
-        } else {
-            (out_buf, false)
-        };
-        let (final_err, err_trunc) = if opts.max_output > 0 {
-            truncate_output(&err_buf, opts.max_output)
-        } else {
-            (err_buf, false)
-        };
-
-        if opts.json {
-            let mut obj = serde_json::json!({
-                "exit_code": code,
-                "timed_out": timed_out,
-                "duration_ms": started.elapsed().as_millis() as u64,
-                "stdout": String::from_utf8_lossy(&final_out),
-                "stderr": String::from_utf8_lossy(&final_err),
-                "truncated": out_trunc || err_trunc,
-            });
-            if opts.detach {
-                let text = String::from_utf8_lossy(&final_out);
-                let mut pid: Option<u32> = None;
-                let mut log: Option<String> = None;
-                for line in text.lines() {
-                    if let Some(v) = line.strip_prefix("pid=") {
-                        pid = v.trim().parse().ok();
-                    } else if let Some(v) = line.strip_prefix("log=") {
-                        log = Some(v.trim().to_string());
-                    }
-                }
-                obj["pid"] = serde_json::json!(pid);
-                obj["log"] = serde_json::json!(log);
-            }
-            println!("{}", serde_json::to_string(&obj)?);
-        } else {
-            if buffered {
-                if !final_out.is_empty() {
-                    let mut o = std::io::stdout().lock();
-                    o.write_all(&final_out)?;
-                    o.flush()?;
-                }
-                if !final_err.is_empty() {
-                    std::io::stderr().lock().write_all(&final_err)?;
-                }
-            }
-            if timed_out {
-                eprintln!(
-                    "{}",
-                    if is_en() {
-                        format!("remote-control: command timed out after {}s (exit 124)", opts.timeout_secs)
-                    } else {
-                        format!("remote-control: 命令执行超时（{} 秒，退出码 124）", opts.timeout_secs)
-                    }
-                );
-            }
-        }
-        Ok(code)
+        let (stdout, out_trunc) = out_buf.finish();
+        let (stderr, err_trunc) = err_buf.finish();
+        Ok(RawOutput {
+            code, stdout, stderr, timed_out,
+            truncated: out_trunc || err_trunc,
+            duration_ms: started.elapsed().as_millis() as u64,
+        })
     })
 }
 
