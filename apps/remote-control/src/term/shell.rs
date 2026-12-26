@@ -75,30 +75,60 @@ impl Drop for RawConsole {
     }
 }
 
+// Stop reading before restoring console modes, even on transport errors.
+struct KeyReader {
+    keys: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for KeyReader {
+    fn drop(&mut self) {
+        self.keys.close();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 /// Keys typed here, as UTF-8, on a thread of their own.
 #[cfg(windows)]
-fn read_keys(input: windows::Win32::Foundation::HANDLE, tx: Sender<Vec<u8>>) {
+fn read_keys(input: windows::Win32::Foundation::HANDLE, tx: Sender<Vec<u8>>) -> std::thread::JoinHandle<()> {
     let raw = input.0 as isize;
     std::thread::spawn(move || {
-        use windows::Win32::System::Console::ReadConsoleW;
-        let input = windows::Win32::Foundation::HANDLE(raw as *mut c_void);
-        let mut buf = [0u16; 512];
+        use windows::Win32::{
+            Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
+            System::{Console::{INPUT_RECORD, KEY_EVENT, ReadConsoleInputW}, Threading::WaitForSingleObject},
+        };
+        let input = HANDLE(raw as *mut c_void);
+        let mut buf = [INPUT_RECORD::default(); 128];
         let mut carry: Option<u16> = None;
-        loop {
-            let mut n = 0u32;
-            if unsafe { ReadConsoleW(input, buf.as_mut_ptr() as *mut c_void, buf.len() as u32, &mut n, None) }.is_err() || n == 0 {
-                return;
+        // Cancelling a pending ReadConsoleW can consume the next console read.
+        // Wait for records instead, so disconnect never leaves a pending read.
+        while !tx.is_closed() {
+            match unsafe { WaitForSingleObject(input, 50) } {
+                WAIT_TIMEOUT => continue,
+                WAIT_OBJECT_0 if !tx.is_closed() => {}
+                _ => return,
             }
+            let mut n = 0;
+            if unsafe { ReadConsoleInputW(input, &mut buf, &mut n) }.is_err() { return; }
             let mut units: Vec<u16> = carry.take().into_iter().collect();
-            units.extend_from_slice(&buf[..n as usize]);
+            for record in &buf[..n as usize] {
+                if u32::from(record.EventType) != KEY_EVENT { continue; }
+                let key = unsafe { record.Event.KeyEvent };
+                let ch = unsafe { key.uChar.UnicodeChar };
+                if key.bKeyDown.as_bool() && ch != 0 {
+                    units.extend(std::iter::repeat_n(ch, usize::from(key.wRepeatCount.max(1))));
+                }
+            }
             if units.last().is_some_and(|u| (0xD800..0xDC00).contains(u)) {
                 carry = units.pop();
             }
-            if tx.blocking_send(String::from_utf16_lossy(&units).into_bytes()).is_err() {
+            if !units.is_empty() && tx.blocking_send(String::from_utf16_lossy(&units).into_bytes()).is_err() {
                 return;
             }
         }
-    });
+    })
 }
 
 /// Unix: the terminal in raw mode while the shell runs (keys go to the remote
@@ -156,10 +186,17 @@ impl Drop for RawConsole {
 
 /// Unix: bytes typed here, on a thread of their own.
 #[cfg(unix)]
-fn read_keys(input: i32, tx: Sender<Vec<u8>>) {
+fn read_keys(input: i32, tx: Sender<Vec<u8>>) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut buf = [0u8; 1024];
-        loop {
+        while !tx.is_closed() {
+            let mut fd = libc::pollfd { fd: input, events: libc::POLLIN, revents: 0 };
+            match unsafe { libc::poll(&mut fd, 1, 50) } {
+                0 => continue,
+                -1 if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => continue,
+                -1 => return,
+                _ => {}
+            }
             let n = unsafe { libc::read(input, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
             if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                 continue;
@@ -168,7 +205,7 @@ fn read_keys(input: i32, tx: Sender<Vec<u8>>) {
                 return;
             }
         }
-    });
+    })
 }
 
 /// Writes the shell's output; what is not UTF-8 shows as replacement characters.
@@ -215,7 +252,7 @@ pub fn open_for_session() {
 }
 
 /// A terminal window with `remote-control shell` to `id`: Windows Terminal, else a console window.
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop"))]
 pub fn open_window(id: iroh::EndpointId, _name: &str) -> Result<()> {
     #[cfg(all(feature = "embedded", feature = "desktop"))]
     if crate::embedded::lobby_key().is_some() { return crate::embedded::open_terminal(id); }
@@ -433,13 +470,19 @@ pub fn shell(device: &str) -> Result<i32> {
 }
 
 fn shell_inner(device: &str) -> Result<i32> {
+    static TERMINAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = TERMINAL.try_lock().map_err(|_| anyhow::anyhow!("terminal already in use"))?;
     let rt = runtime()?;
     rt.block_on(async {
         let (id, name) = find(device)?;
         let safe_name = clean_title(&name);
         let raw = RawConsole::new()?;
         let (cols, rows) = raw.size();
-        print!("\x1b]0;{safe_name} · {}\x07", tr("终端", "Terminal"));
+        #[cfg(feature = "embedded")]
+        let embedded = crate::embedded::active();
+        #[cfg(not(feature = "embedded"))]
+        let embedded = false;
+        if !embedded { print!("\x1b]0;{safe_name} · {}\x07", tr("终端", "Terminal")); }
         if is_en() {
             eprintln!("Connecting to \"{safe_name}\"...\r");
         } else {
@@ -449,39 +492,45 @@ fn shell_inner(device: &str) -> Result<i32> {
         open.cols = cols;
         open.rows = rows;
         let Session { ep, conn, mut send, mut recv, .. } = connect(id, open).await?;
-        let (tx, mut keys) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
-        read_keys(raw.input, tx);
+        let (tx, keys) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+        let mut reader = KeyReader { keys, worker: Some(read_keys(raw.input, tx)) };
         let mut size = (cols, rows);
         let mut tick = tokio::time::interval(std::time::Duration::from_millis(200));
         let mut carry = Vec::new();
-        let code = loop {
-            tokio::select! {
-                k = keys.recv() => match k {
-                    Some(k) => write_frame(&mut send, INPUT, &k).await?,
-                    None => break 0,
-                },
-                _ = tick.tick() => {
-                    let now = raw.size();
-                    if now != size {
-                        size = now;
-                        write_frame(&mut send, RESIZE, &resize(now.0, now.1)).await?;
-                    }
-                }
-                f = read_frame(&mut recv) => match f {
-                    Ok(Some((OUTPUT, b))) => show(&mut carry, &b),
-                    Ok(Some((EXIT, b))) => break Fields::new(&b).u32().unwrap_or(0) as i32,
-                    Ok(Some(_)) => {}
-                    _ => {
-                        drop(raw);
-                        if is_en() {
-                            bail!("Connection to \"{name}\" was lost");
-                        } else {
-                            bail!("和「{name}」的连接断开了");
+        // A resize or keystroke must not cancel a partially read frame.
+        let code = 'session: loop {
+            let frame = read_frame(&mut recv);
+            tokio::pin!(frame);
+            let incoming = loop {
+                tokio::select! {
+                    k = reader.keys.recv() => match k {
+                        Some(k) => write_frame(&mut send, INPUT, &k).await?,
+                        None => break 'session 0,
+                    },
+                    _ = tick.tick() => {
+                        let now = raw.size();
+                        if now != size {
+                            size = now;
+                            write_frame(&mut send, RESIZE, &resize(now.0, now.1)).await?;
                         }
+                    }
+                    f = &mut frame => break f,
+                }
+            };
+            match incoming {
+                Ok(Some((OUTPUT, b))) => show(&mut carry, &b),
+                Ok(Some((EXIT, b))) => break Fields::new(&b).u32()? as i32,
+                Ok(Some(_)) => {}
+                _ => {
+                    if is_en() {
+                        bail!("Connection to \"{name}\" was lost");
+                    } else {
+                        bail!("和「{name}」的连接断开了");
                     }
                 }
             }
         };
+        drop(reader);
         drop(raw);
         bye(&conn, &ep).await;
         Ok(code)

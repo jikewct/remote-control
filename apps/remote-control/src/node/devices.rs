@@ -501,7 +501,7 @@ impl Node {
                 h.term_granted = false;
             }
             self.sh.save(&mut st);
-            #[cfg(windows)]
+            #[cfg(all(windows, feature = "desktop"))]
             if on
                 && !self.sh.opts.service
                 && !st.settings.hide_service_tip

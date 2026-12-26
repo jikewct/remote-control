@@ -119,7 +119,7 @@ fn default_max_nodes() -> usize {
     120
 }
 
-#[cfg(feature = "desktop")]
+#[cfg(any(feature = "desktop", feature = "embedded"))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MonitorInfo {
     pub index: u8,
@@ -133,7 +133,7 @@ pub struct MonitorInfo {
     pub slot: u8,
 }
 
-#[cfg(feature = "desktop")]
+#[cfg(any(feature = "desktop", feature = "embedded"))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WindowInfo {
     pub hwnd: u64,
@@ -147,7 +147,7 @@ pub struct WindowInfo {
     pub height: i32,
 }
 
-#[cfg(feature = "desktop")]
+#[cfg(any(feature = "desktop", feature = "embedded"))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UiNodeInfo {
     pub id: String,

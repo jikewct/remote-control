@@ -789,6 +789,7 @@ pub fn exec_detached(service: bool, command: &str, opts: &ExecOptions) -> Result
 
 /// Starts this exe with `args` as the console user (SYSTEM when nobody is
 /// signed in), with pipes for its standard handles.
+#[cfg(feature = "desktop")]
 pub fn self_piped(args: &str) -> Result<Exec> {
     let who = who(true, true)?;
     let cmd = format!("\"{}\" {args}", crate::install::live_exe()?.display());
@@ -806,6 +807,7 @@ pub fn self_piped(args: &str) -> Result<Exec> {
 
 /// Runs this exe with `args` as the console user and returns what it wrote
 /// to stdout; killed after `timeout`.
+#[cfg(feature = "desktop")]
 pub fn self_as_user(args: &str, timeout: std::time::Duration) -> Result<Vec<u8>> {
     let Exec { proc, stdin, stdout: mut out, stderr, .. } = self_piped(args)?;
     drop((stdin, stderr));

@@ -51,6 +51,22 @@ pub(crate) fn viewer_reply(request: &str) -> Option<Result<String>> {
 #[cfg(feature = "desktop")]
 pub mod desktop_bridge;
 
+/// Only for standalone managed viewers. EOF also covers unexpected parent exit.
+#[cfg(feature = "desktop")]
+pub fn watch_viewer_parent() -> Result<()> {
+    use std::{io::Read, thread, time::Duration};
+    thread::Builder::new().name("viewer-parent".into()).spawn(|| {
+        let _ = std::io::stdin().read(&mut [0]);
+        // Connection setup may not have created the window yet.
+        for _ in 0..30 {
+            crate::window::close();
+            thread::sleep(Duration::from_millis(100));
+        }
+        std::process::exit(1);
+    })?;
+    Ok(())
+}
+
 #[cfg(feature = "desktop")]
 pub(crate) fn open_terminal(id: EndpointId) -> Result<()> {
     let key = viewer_key().ok_or_else(|| anyhow::anyhow!("missing embedded identity"))?;
@@ -136,6 +152,28 @@ pub fn capture_exec(
 /// Uses the caller's terminal and returns errors without waiting for Enter.
 pub fn shell(key: &Path, request: NodeRequest, device: &str) -> Result<i32> {
     scoped(key, request, || crate::term::shell(device))
+}
+
+pub use crate::term::{MonitorInfo, UiNodeInfo, WindowInfo};
+
+/// Keep the local path native and the remote path separate from the resolved endpoint.
+pub fn transfer(
+    key: &Path, request: NodeRequest, device: EndpointId, upload: bool,
+    local: PathBuf, remote: &str, options: CpCliOpts,
+) -> Result<(u64, u64)> {
+    use crate::term::What;
+    scoped(key, request, || {
+        init_language();
+        let what = if upload { What::Put } else { What::Get };
+        crate::term::transfer(what, &device.to_string(), remote, local, options, false)
+    })
+}
+
+/// Return metadata and any image payload without touching stdout or the filesystem.
+pub fn gui(
+    key: &Path, request: NodeRequest, device: EndpointId, action: GuiReq,
+) -> Result<(serde_json::Value, Vec<u8>)> {
+    scoped(key, request, || crate::term::gui_call(&device.to_string(), &action, false))
 }
 
 pub fn copy(

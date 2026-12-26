@@ -17,11 +17,15 @@ mod shell;
 mod skill;
 
 #[cfg(feature = "embedded")]
+pub(crate) use cli::{gui_call, transfer};
+#[cfg(feature = "embedded")]
 pub use cli::{ExecResult, capture_exec};
 pub use cli::{CP_HELP, CpCliOpts, EXEC_HELP, ExecCliOpts, cp_with_opts, exec_with_opts, shot, ui, windows};
 pub use gui::{GuiReq, format_ui_tree};
 #[cfg(feature = "desktop")]
-pub use gui::{GuiResp, MonitorInfo, UiNodeInfo, WindowInfo};
+pub use gui::GuiResp;
+#[cfg(any(feature = "desktop", feature = "embedded"))]
+pub use gui::{MonitorInfo, UiNodeInfo, WindowInfo};
 #[cfg(all(feature = "desktop", any(windows, target_os = "linux")))]
 pub use gui::{downscale_bgra, encode_bgra_png};
 #[cfg(feature = "desktop")]

@@ -7,7 +7,7 @@ use anyhow::{Result, anyhow, bail};
 
 use super::{
     GuiReq,
-    client::{connect_session, find, runtime},
+    client::{open_session, find, runtime},
     format_ui_tree,
     protocol::{
         CHUNK, DATA, DONE, END, ERROR, EXIT, EXIT_TIMEOUT, FLAG_DETACH, FLAG_ELEVATED,
@@ -440,9 +440,20 @@ pub fn cp_with_opts(from: &str, to: &str, opts: CpCliOpts) -> Result<()> {
             )
         ),
     };
-    let local = PathBuf::from(local);
+    let (files, bytes) = transfer(what, device, remote, local.into(), opts, true)?;
+    if is_en() {
+        eprintln!("Copied {files} file(s), {}", size_text(bytes));
+    } else {
+        eprintln!("已复制 {files} 个文件，共 {}", size_text(bytes));
+    }
+    Ok(())
+}
+
+pub(crate) fn transfer(
+    what: What, device: &str, remote: &str, local: PathBuf, opts: CpCliOpts, console: bool,
+) -> Result<(u64, u64)> {
     let rt = runtime()?;
-    let (files, bytes) = rt.block_on(async {
+    rt.block_on(async {
         let (id, _) = find(device)?;
         let mut open = Open::basic(what, remote.to_string(), String::new());
         if opts.admin {
@@ -452,7 +463,7 @@ pub fn cp_with_opts(from: &str, to: &str, opts: CpCliOpts) -> Result<()> {
         open.max_bytes = opts.max_bytes;
         let requires_v2 = open.requires_v2();
 
-        let mut tr_conn = connect_session(id, open).await?;
+        let mut tr_conn = open_session(id, open, console).await?;
         if requires_v2 && !tr_conn.is_v2() {
             tr_conn.close().await;
             bail!(
@@ -501,17 +512,11 @@ pub fn cp_with_opts(from: &str, to: &str, opts: CpCliOpts) -> Result<()> {
         };
         tr_conn.close().await;
         r
-    })?;
-    if is_en() {
-        eprintln!("Copied {files} file(s), {}", size_text(bytes));
-    } else {
-        eprintln!("已复制 {files} 个文件，共 {}", size_text(bytes));
-    }
-    Ok(())
+    })
 }
 
 /// Executes one `GuiReq` on `device` over the pooled `rc/term/1` connection.
-fn gui_call(device: &str, req: &GuiReq) -> Result<(serde_json::Value, Vec<u8>)> {
+pub(crate) fn gui_call(device: &str, req: &GuiReq, console: bool) -> Result<(serde_json::Value, Vec<u8>)> {
     #[cfg(feature = "embedded")]
     crate::embedded::init_language();
     #[cfg(not(feature = "embedded"))]
@@ -521,7 +526,7 @@ fn gui_call(device: &str, req: &GuiReq) -> Result<(serde_json::Value, Vec<u8>)> 
     rt.block_on(async {
         let (id, _) = find(device)?;
         let open = Open::basic(What::Gui, payload, String::new());
-        let mut tr_conn = connect_session(id, open).await?;
+        let mut tr_conn = open_session(id, open, console).await?;
         if !tr_conn.is_v2() {
             tr_conn.close().await;
             bail!(
@@ -559,7 +564,7 @@ fn gui_call(device: &str, req: &GuiReq) -> Result<(serde_json::Value, Vec<u8>)> 
 pub fn windows(device: &str, filter: Option<&str>, wait_secs: f64, json: bool) -> Result<()> {
     let wait_ms = (wait_secs.clamp(0.0, 30.0) * 1000.0) as u32;
     let req = GuiReq::Windows { filter: filter.unwrap_or("").to_string(), wait_ms };
-    let (val, _) = gui_call(device, &req)?;
+    let (val, _) = gui_call(device, &req, true)?;
     if json {
         println!("{}", serde_json::to_string(&val)?);
         return Ok(());
@@ -653,7 +658,7 @@ pub fn shot(
         format: resolved_fmt,
         quality,
     };
-    let (mut val, img_bytes) = gui_call(device, &req)?;
+    let (mut val, img_bytes) = gui_call(device, &req, true)?;
     let actual_ext = val["format"].as_str().unwrap_or("jpg").to_string();
     let path = match out_path {
         Some(p) => p,
@@ -695,7 +700,7 @@ pub fn shot(
 /// `remote-control ui <device> ...`
 pub fn ui(device: &str, req: GuiReq, json: bool) -> Result<()> {
     let is_tree = matches!(req, GuiReq::UiTree { .. });
-    let (val, _) = gui_call(device, &req)?;
+    let (val, _) = gui_call(device, &req, true)?;
     if json {
         println!("{}", serde_json::to_string(&val)?);
     } else if is_tree {

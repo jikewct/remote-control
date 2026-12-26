@@ -272,12 +272,12 @@ impl Node {
             BatchCode::decode(&b.code_text).is_ok_and(|c| c.controller == me && b.token_matches(&c.token))
         );
         let pending_enrolls = crate::batch::PendingEnrolls::load(&crate::batch::pending_path(&opts.key));
-        #[cfg(windows)]
+        #[cfg(all(windows, feature = "desktop"))]
         let suggest = (!opts.service
             && !settings.hide_service_tip
             && crate::install::service_running() != Some(true))
             .then(String::new);
-        #[cfg(not(windows))]
+        #[cfg(not(all(windows, feature = "desktop")))]
         let suggest = None;
         let st = St {
             settings,
@@ -303,7 +303,7 @@ impl Node {
             relay_active: BTreeMap::new(),
             handoff_host,
         };
-        #[cfg(windows)]
+        #[cfg(all(windows, feature = "desktop"))]
         let vdisplay = if opts.manage_vdisplays {
             match crate::vdisplay::VirtualDisplayManager::new(
                 me.to_string(),
@@ -543,7 +543,7 @@ impl Node {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "desktop"))]
     fn shutdown_displays(&self, os_shutdown: bool, keep_persistent: bool) {
         if let Err(e) = self.sh.privacy.shutdown(os_shutdown, keep_persistent) {
             log!("privacy: shutdown failed; leaving virtual displays attached: {e:#}");

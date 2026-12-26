@@ -448,6 +448,7 @@ pub(crate) fn is_elevated_integrity_rid(rid: u32) -> bool {
 /// Whether the foreground window belongs to a High-IL (or higher) process while
 /// this host runs unprivileged (non-service, Medium IL), meaning Windows UIPI
 /// will silently drop injected keyboard and mouse input to that window.
+#[cfg(feature = "desktop")]
 pub fn foreground_elevated() -> bool {
     use windows::Win32::{
         Foundation::{CloseHandle, E_ACCESSDENIED, ERROR_INSUFFICIENT_BUFFER, HANDLE},

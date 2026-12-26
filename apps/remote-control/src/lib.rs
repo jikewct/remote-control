@@ -27,13 +27,16 @@ mod pipe;
 mod proto;
 #[cfg(windows)]
 mod reg;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "desktop"))]
 mod winlogon_ui;
+#[cfg(all(windows, not(feature = "desktop")))]
+mod desktop;
 #[cfg(feature = "desktop")]
 mod plugin_easytier;
 #[cfg(win_mac_desktop)]
 mod unlock_vault;
 mod release;
+#[cfg(any(not(windows), feature = "desktop"))]
 #[cfg_attr(target_os = "macos", path = "mac/service.rs")]
 #[cfg_attr(target_os = "linux", path = "linux/service.rs")]
 mod service;
@@ -156,6 +159,13 @@ pub(crate) mod session_log {
     }
 }
 
+fn write_service_log(line: &str) -> bool {
+    #[cfg(any(not(windows), feature = "desktop"))]
+    return service::write_log_line(line);
+    #[cfg(all(windows, not(feature = "desktop")))]
+    { let _ = line; false }
+}
+
 /// `log!(...)`: one timestamped line to stderr in audio-agent mode, otherwise to the log file or stdout.
 #[macro_export]
 macro_rules! log {
@@ -165,7 +175,7 @@ macro_rules! log {
             if !$crate::session_log::write(&line) {
                 if $crate::stats::LOG_STDERR.load(std::sync::atomic::Ordering::Relaxed) {
                     eprintln!("{line}");
-                } else if !$crate::service::write_log_line(&line) {
+                } else if !$crate::write_service_log(&line) {
                     println!("{line}");
                 }
             }

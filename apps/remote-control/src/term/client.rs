@@ -218,10 +218,6 @@ async fn try_connect_pooled(id: iroh::EndpointId, open: &Open, console: bool) ->
 }
 
 /// Connects via the local node's connection pool if available, else falls back to a direct connection.
-pub async fn connect_session(id: iroh::EndpointId, open: Open) -> Result<Transport> {
-    open_session(id, open, true).await
-}
-
 pub(super) async fn open_session(id: iroh::EndpointId, open: Open, console: bool) -> Result<Transport> {
     if let Some(t) = try_connect_pooled(id, &open, console).await? {
         return Ok(t);
@@ -308,6 +304,12 @@ fn bye_on_console_exit(conn: &Connection, ep: &iroh::Endpoint) {
 
 /// Connects to `id` with a session key of its own (and the node's proof for it), as a session window does, and opens `open`.
 pub async fn connect(id: iroh::EndpointId, open: Open) -> Result<Session> {
+    // An embedded shell can be followed by other work in the same process.
+    // Leave process-wide signal handlers and their runtime ownership to the caller.
+    #[cfg(feature = "embedded")]
+    if crate::embedded::active() {
+        return connect_direct(id, open, false).await;
+    }
     connect_direct(id, open, true).await
 }
 

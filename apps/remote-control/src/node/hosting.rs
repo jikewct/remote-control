@@ -1119,9 +1119,14 @@ async fn handle_term_proxy_conn(sh: Arc<Shared>, stream: tokio::net::TcpStream, 
             return Ok(());
         }
     };
-    if term::write_frame(&mut q_send, term::OPEN, &open.encode()).await.is_err() {
-        // Stale pooled connection: evict and retry once on a fresh connection.
+    if let Err(error) = term::write_frame(&mut q_send, term::OPEN, &open.encode()).await {
         evict_term(&lease, &conn).await;
+        // A GUI action is carried in OPEN itself. Delivery is uncertain on write failure.
+        if matches!(open.what, term::What::Gui) {
+            term::write_frame_io(&mut tcp_w, term::ERROR, format!("{error:#}").as_bytes()).await?;
+            return Ok(());
+        }
+        // Other operations retain the existing stale-connection fallback.
         match open_pooled_term_stream(&sh, target, &lease).await {
             Ok((c2, mut s2, r2)) => {
                 if let Err(e2) = term::write_frame(&mut s2, term::OPEN, &open.encode()).await {

@@ -398,6 +398,7 @@ impl Node {
                 Ok(String::new())
             }
             "lobby-closed" => Ok(self.lobby_closing(f.get(1).copied().unwrap_or(""))),
+            #[cfg(any(not(windows), feature = "desktop"))]
             "log" => {
                 notify = false;
                 self.log_tail(f.get(1).and_then(|n| n.parse().ok()).unwrap_or(200))
@@ -612,9 +613,9 @@ impl Node {
             "vdisplay-install" => self.vdisplay_install(),
             #[cfg(win_mac_desktop)]
             "vdisplay-uninstall" => self.vdisplay_uninstall(),
-            #[cfg(windows)]
+            #[cfg(all(windows, feature = "desktop"))]
             "gamepad-install" => self.gamepad_install(),
-            #[cfg(windows)]
+            #[cfg(all(windows, feature = "desktop"))]
             "gamepad-uninstall" => self.gamepad_uninstall(),
             other => Err(anyhow!("unknown request {other}")),
         };
@@ -629,6 +630,7 @@ impl Node {
 
     /// The last `lines` lines of the service's log, which only admins can
     /// open directly. It holds no keys or tokens.
+    #[cfg(any(not(windows), feature = "desktop"))]
     fn log_tail(&self, lines: usize) -> Result<String> {
         if !self.sh.opts.service {
             return Err(anyhow!("only the service keeps its log out of reach"));
@@ -819,7 +821,7 @@ impl Node {
             // A completed snapshot with no manager is not a pending probe.
             out += "vdriver\tunavailable\t\t\t\t\n";
         }
-        #[cfg(windows)]
+        #[cfg(all(windows, feature = "desktop"))]
         {
             let (state, err) = if crate::gamepad::is_driver_installing() {
                 ("installing", String::new())
