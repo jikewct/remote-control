@@ -1833,33 +1833,36 @@ pub(super) fn can_preempt_active_hosting(
     host_id != incoming && uses > 0 && active_terms == 0 && auto_accept && allow_preempt
 }
 
+#[cfg(win_mac_desktop)]
+fn hosting_bar(_sh: &Arc<Shared>, id: EndpointId, name: &str, cut: &HostingToken) -> ctlbar::Bar {
+    let cut = cut.clone();
+    let node = Arc::downgrade(_sh);
+    let disconnect = move || {
+        let Some(node) = node.upgrade() else { return };
+        let st = node.st.lock().unwrap();
+        // A stale bar must not end a replacement session, even for the same device.
+        if st.hosting.as_ref().is_some_and(|h| Arc::ptr_eq(&h.cut, &cut)) {
+            node.disconnect_hosted_device(st, id);
+        }
+    };
+    let node = Arc::downgrade(_sh);
+    ctlbar::show_with_receiving(name, disconnect, move || node.upgrade().is_some_and(|sh| sh.files.receiving()))
+}
+
 fn start_hosting(_sh: &Arc<Shared>, st: &mut St, id: EndpointId, name: &str, access: Access) -> HostingToken {
     if matches!(access, Access::Command | Access::Shell) { st.active_terms += 1; }
     if let Some(h) = st.hosting.as_mut().filter(|h| h.id == id) {
         h.uses += 1;
         h.idle_since = None;
+        #[cfg(win_mac_desktop)]
+        if h._bar.is_none() { h._bar = Some(hosting_bar(_sh, id, name, &h.cut)); }
         return h.cut.clone();
     }
     let cut = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    #[cfg(win_mac_desktop)]
-    let bar = {
-        let cut = cut.clone();
-        let node = Arc::downgrade(_sh);
-        let disconnect = move || {
-            let Some(node) = node.upgrade() else { return };
-            let st = node.st.lock().unwrap();
-            // A stale bar must not end a replacement session, even for the same device.
-            if st.hosting.as_ref().is_some_and(|h| Arc::ptr_eq(&h.cut, &cut)) {
-                node.disconnect_hosted_device(st, id);
-            }
-        };
-        let node = Arc::downgrade(_sh);
-        ctlbar::show_with_receiving(name, disconnect, move || node.upgrade().is_some_and(|sh| sh.files.receiving()))
-    };
     st.hosting = Some(Hosting {
         id, name: name.to_string(), uses: 1, idle_since: None, term_granted: false, cut: cut.clone(),
         #[cfg(win_mac_desktop)]
-        _bar: bar,
+        _bar: Some(hosting_bar(_sh, id, name, &cut)),
     });
     cut
 }
@@ -1873,6 +1876,10 @@ fn end_use(st: &mut St, token: &HostingToken, linger: bool) {
     if h.uses > 0 {
         return;
     }
+    // The remaining slot may cache consent or keep a transport warm. Neither
+    // is active remote control: dismiss the indicator as soon as work ends.
+    #[cfg(win_mac_desktop)]
+    h._bar.take();
     if linger && !h.cut.load(std::sync::atomic::Ordering::SeqCst) {
         h.idle_since = Some(Instant::now());
     } else {
@@ -1891,6 +1898,57 @@ pub(super) fn hosting_over(st: &mut St) -> bool {
     over
 }
 
+#[cfg(test)]
+#[tokio::test]
+async fn idle_terminal_consent_has_no_active_hosting_status_or_control_bar() -> Result<()> {
+    let dir = super::handoff_tests::temp_dir("idle-terminal-status");
+    std::fs::write(dir.join("settings.txt"), "public_relays=0\nlan_visible=0\n")?;
+    let mut opts = test_options();
+    opts.key = dir.join("device.key");
+    opts.lan = false;
+    let node = Node::start(opts).await?;
+    let peer = SecretKey::generate().public();
+    let token = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    node.sh.st.lock().unwrap().hosting = Some(Hosting {
+        id: peer, name: "peer".into(), uses: 2, idle_since: None,
+        term_granted: true, cut: token.clone(),
+        #[cfg(win_mac_desktop)]
+        _bar: Some(Default::default()),
+    });
+    assert!(node.request("peek").contains("hosting\t"));
+    {
+        let mut st = node.sh.st.lock().unwrap();
+        end_use(&mut st, &token, true);
+        assert_eq!(st.hosting.as_ref().unwrap().uses, 1);
+        #[cfg(win_mac_desktop)]
+        assert!(st.hosting.as_ref().unwrap()._bar.is_some());
+    }
+    assert!(node.request("peek").contains("hosting\t"), "another active use must keep the indicator");
+    {
+        let mut st = node.sh.st.lock().unwrap();
+        end_use(&mut st, &token, true);
+        let h = st.hosting.as_ref().unwrap();
+        assert_eq!(h.uses, 0);
+        assert!(h.term_granted && h.idle_since.is_some(), "consent should remain reusable");
+        #[cfg(win_mac_desktop)]
+        assert!(h._bar.is_none());
+    }
+    assert!(!node.request("peek").contains("hosting\t"), "idle consent is not active control");
+    {
+        let mut st = node.sh.st.lock().unwrap();
+        let resumed = start_hosting(&node.sh, &mut st, peer, "peer", Access::Shell);
+        assert!(Arc::ptr_eq(&resumed, &token));
+        #[cfg(win_mac_desktop)]
+        assert!(st.hosting.as_ref().unwrap()._bar.is_some());
+        end_use(&mut st, &resumed, false);
+        st.active_terms -= 1;
+        assert!(st.hosting.is_none());
+    }
+    node.stop().await;
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
 #[cfg(all(test, windows, feature = "desktop"))]
 #[tokio::test]
 async fn stuck_disconnect_is_generation_safe_and_pooled_streams_expire_after_linger() -> Result<()> {
@@ -1906,7 +1964,7 @@ async fn stuck_disconnect_is_generation_safe_and_pooled_streams_expire_after_lin
     // Inert native handle: no control bar windows are created by this test.
     let slot = || Hosting {
         id: peer, name: String::new(), uses: 1, idle_since: None, term_granted: false, cut: Default::default(),
-        _bar: Default::default(),
+        _bar: Some(Default::default()),
     };
     let active = Arc::new(AtomicUsize::new(0));
     let stream = || {

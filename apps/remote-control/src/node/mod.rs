@@ -251,7 +251,7 @@ struct Hosting {
     id: EndpointId,
     name: String,
     #[cfg(win_mac_desktop)]
-    _bar: ctlbar::Bar,
+    _bar: Option<ctlbar::Bar>,
     uses: u32,
     idle_since: Option<Instant>,
     /// Terminal/Agent consent granted for a non-auto-accept device (10 min idle grace).

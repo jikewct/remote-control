@@ -737,7 +737,7 @@ impl Node {
             let ms = up(g).flatten().map_or_else(String::new, |m| m.to_string());
             out += &format!("relay\t{}\t{state}\t{}\t{ms}\n", url_list(g), via.unwrap_or_default());
         }
-        if let Some(h) = &st.hosting {
+        if let Some(h) = st.hosting.as_ref().filter(|h| h.uses != 0) {
             out += &format!("hosting\t{}\t{}\n", h.id, h.name);
         }
         if let Some(a) = &st.asking {
