@@ -945,8 +945,6 @@ fn detach_in(display: &str, label: &str, private_grant: Option<&str>, cancelled:
         "--key".into(),
         spec.key.display().to_string(),
     ];
-    #[cfg(feature = "embedded")]
-    if crate::embedded::viewer_key().is_some() { args[0] = "__rc-view".into(); }
     args.extend(["--parent".into(), window::this_window().to_string(), "--popout-pipe".into()]);
     if private_grant.is_some() { args.push("--private-display".into()); }
     if spec.read_only || !window::input() {
@@ -988,8 +986,19 @@ fn detach_in(display: &str, label: &str, private_grant: Option<&str>, cancelled:
     // and a second display's window does not truncate the first one's.
     let name = format!("popout-{}.log", file_safe(display));
     let mut out = std::fs::File::create(spec.key.with_file_name(name))?;
-    let mut cmd = std::process::Command::new(crate::install::live_exe()?);
-    cmd.args(&args)
+    let mut cmd = {
+        #[cfg(feature = "embedded")]
+        if crate::embedded::viewer_key().is_some() {
+            crate::embedded::desktop_bridge::viewer_command(&args)?
+        } else {
+            let mut cmd = std::process::Command::new(crate::install::live_exe()?);
+            cmd.args(&args);
+            cmd
+        }
+        #[cfg(not(feature = "embedded"))]
+        { let mut cmd = std::process::Command::new(crate::install::live_exe()?); cmd.args(&args); cmd }
+    };
+    cmd
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::from(out.try_clone()?))
         .stderr(std::process::Stdio::from(out.try_clone()?));

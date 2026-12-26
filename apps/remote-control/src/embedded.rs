@@ -49,111 +49,12 @@ pub(crate) fn viewer_reply(request: &str) -> Option<Result<String>> {
 }
 
 #[cfg(feature = "desktop")]
+pub mod desktop_bridge;
+
+#[cfg(feature = "desktop")]
 pub(crate) fn open_terminal(id: EndpointId) -> Result<()> {
-    use std::process::{Command, Stdio};
     let key = viewer_key().ok_or_else(|| anyhow::anyhow!("missing embedded identity"))?;
-    let exe = std::env::current_exe()?;
-    let args = [
-        std::ffi::OsString::from("__rc-shell"),
-        "--key".into(),
-        key.as_os_str().to_owned(),
-        id.to_string().into(),
-    ];
-    #[cfg(target_os = "macos")]
-    {
-        let quote =
-            |s: &std::ffi::OsStr| format!("'{}'", s.to_string_lossy().replace('\'', "'\\''"));
-        let command = std::iter::once(exe.as_os_str())
-            .chain(args.iter().map(|arg| arg.as_os_str()))
-            .map(quote)
-            .collect::<Vec<_>>()
-            .join(" ");
-        let script = format!(
-            "tell application \"Terminal\"\nactivate\ndo script \"exec {}\"\nend tell",
-            command.replace('\\', "\\\\").replace('"', "\\\"")
-        );
-        let mut child = Command::new("/usr/bin/osascript")
-            .args(["-e", &script])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        std::thread::spawn(move || {
-            if let Err(error) = child.wait() {
-                crate::log!("terminal launcher: {error}");
-            }
-        });
-        Ok(())
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        if Command::new("wt.exe")
-            .args([
-                "-w",
-                "new",
-                "new-tab",
-                "--title",
-                "AIDesk terminal",
-                "cmd.exe",
-                "/d",
-                "/c",
-                "start",
-                "AIDesk",
-                "/wait",
-                "/b",
-            ])
-            .arg(&exe)
-            .args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .is_ok()
-        {
-            return Ok(());
-        }
-        Command::new("cmd.exe")
-            .args(["/d", "/c", "start", "AIDesk", "/wait", "/b"])
-            .arg(&exe)
-            .args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(0x10)
-            .spawn()?;
-        Ok(())
-    }
-    #[cfg(target_os = "linux")]
-    {
-        for (terminal, flag) in [
-            ("x-terminal-emulator", "-e"),
-            ("gnome-terminal", "--"),
-            ("konsole", "-e"),
-            ("xfce4-terminal", "-x"),
-            ("kitty", "--"),
-            ("alacritty", "-e"),
-            ("xterm", "-e"),
-        ] {
-            if let Ok(mut child) = Command::new(terminal)
-                .arg(flag)
-                .arg(&exe)
-                .args(&args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            {
-                std::thread::spawn(move || {
-                    if let Err(error) = child.wait() {
-                        crate::log!("terminal launcher: {error}");
-                    }
-                });
-                return Ok(());
-            }
-        }
-        bail!("No supported terminal emulator found")
-    }
+    desktop_bridge::open_terminal(key, id)
 }
 
 struct Context {

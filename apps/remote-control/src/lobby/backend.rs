@@ -2296,7 +2296,17 @@ impl Backend {
         let sh = self.sh.clone();
         let name = name.to_string();
         let r = std::thread::Builder::new().name("session".into()).spawn(move || {
-            if let Err(e) = session(&sh, id, &name, click_at) {
+            #[cfg(feature = "embedded")]
+            crate::embedded::desktop_bridge::report(id, crate::embedded::desktop_bridge::SessionPhase::Connecting);
+            let result = session(&sh, id, &name, click_at);
+            #[cfg(feature = "embedded")]
+            {
+                use crate::embedded::desktop_bridge::{report, SessionPhase};
+                let cancelled = sh.sessions.lock().unwrap().get(&id).is_some_and(|e| e.cancelled);
+                let phase = if cancelled { SessionPhase::Cancelled } else if result.is_err() { SessionPhase::Failed } else { SessionPhase::Closed };
+                report(id, phase);
+            }
+            if let Err(e) = result {
                 let msg = if crate::i18n::is_en() {
                     format!("Could not control \"{name}\": {e:#}")
                 } else {
@@ -2848,6 +2858,8 @@ fn session_in_process(sh: &Arc<Sh>, id: EndpointId, name: &str, click_at: Instan
     };
     let current = Arc::downgrade(sh);
     let report = Arc::new(move |event| {
+        #[cfg(feature = "embedded")]
+        crate::embedded::desktop_bridge::report_view(id, &event);
         let Some(sh) = current.upgrade() else { return };
         let mut sessions = sh.sessions.lock().unwrap();
         let Some(entry) = sessions.get_mut(&id) else { return };
@@ -2912,7 +2924,6 @@ fn session(sh: &Arc<Sh>, id: EndpointId, name: &str, click_at: Instant) -> Resul
         args.push("--no-public".into());
     }
     args.extend(sh.view_args.iter().cloned());
-    if super::embedded() { args[0] = "__rc-view".into(); }
     let log_path = sh.key.with_file_name(format!("session-{}.log", id.fmt_short()));
     log!("lobby: session to {name}: {}", args.join(" "));
     if sh.sessions.lock().unwrap().get(&id).is_some_and(|e| e.cancelled) {
@@ -2930,15 +2941,29 @@ fn session(sh: &Arc<Sh>, id: EndpointId, name: &str, click_at: Instant) -> Resul
             (None, std::process::Stdio::null())
         }
     };
-    let mut cmd = std::process::Command::new(install::live_exe()?);
-    cmd.args(&args);
+    let mut cmd = {
+        #[cfg(feature = "embedded")]
+        if super::embedded() {
+            crate::embedded::desktop_bridge::viewer_command(&args)?
+        } else {
+            let mut cmd = std::process::Command::new(install::live_exe()?);
+            cmd.args(&args);
+            cmd
+        }
+        #[cfg(not(feature = "embedded"))]
+        { let mut cmd = std::process::Command::new(install::live_exe()?); cmd.args(&args); cmd }
+    };
     if !sh.view_args.iter().any(|x| x == "--key" || x.starts_with("--key=")) {
         cmd.arg("--key").arg(&sh.key);
     }
     cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(child_stderr);
-    let mut child = cmd.spawn()?;
+    let child = cmd.spawn()?;
+    #[cfg(feature = "embedded")]
+    let mut child = crate::embedded::desktop_bridge::ViewerChild::new(child);
+    #[cfg(not(feature = "embedded"))]
+    let mut child = child;
     {
         let mut s = sh.sessions.lock().unwrap();
         if let Some(e) = s.get_mut(&id) {
@@ -2998,6 +3023,8 @@ fn session(sh: &Arc<Sh>, id: EndpointId, name: &str, click_at: Instant) -> Resul
             continue;
         }
         if let Some(event) = crate::view::ViewEvent::parse_status(word, text) {
+            #[cfg(feature = "embedded")]
+            crate::embedded::desktop_bridge::report_view(id, &event);
             let update = {
                 let mut sessions = sh.sessions.lock().unwrap();
                 sessions.get_mut(&id).map(|e| e.apply(event))

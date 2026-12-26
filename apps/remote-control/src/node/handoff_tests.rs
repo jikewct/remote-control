@@ -1925,7 +1925,8 @@ fn linux_ipc_stops_before_identity_reuse_and_preserves_replacements() -> Result<
 
 
 #[tokio::test]
-async fn account_membership_is_ephemeral_and_never_grants_unattended_control() {
+async fn account_membership_auto_accepts_only_desktop_and_is_ephemeral() {
+    use super::hosting::{Access, auto_accept_access};
     let dir = temp_dir("account-membership");
     std::fs::write(dir.join("settings.txt"), "public_relays=0\nlan_visible=0\n").unwrap();
     let mut opts = test_options();
@@ -1940,6 +1941,17 @@ async fn account_membership_is_ephemeral_and_never_grants_unattended_control() {
         assert!(node.sh.knows(&st, &peer));
         assert!(node.sh.wanted(&st, &peer));
         assert!(st.store.get(&peer).is_none(), "membership must not create a control grant");
+        #[cfg(feature = "desktop")]
+        {
+            assert!(auto_accept_access(&st, &peer, Access::Desktop));
+            assert!(!auto_accept_access(&st, &id(92), Access::Desktop));
+            assert!(!auto_accept_access(&st, &node.id(), Access::Desktop));
+            #[cfg(linux_desktop)]
+            assert_eq!(super::hosting::check_access(&st, &peer, Access::Desktop, || true), Ok(()));
+        }
+        for access in [Access::Shell, Access::Command, Access::AdminWrite] {
+            assert!(!auto_accept_access(&st, &peer, access));
+        }
         assert!(node.sh.guests(&st).iter().any(|guest| guest.id == peer));
     }
     assert!(node.request("peek").contains(&peer.to_string()));
@@ -1949,7 +1961,30 @@ async fn account_membership_is_ephemeral_and_never_grants_unattended_control() {
         assert!(!node.sh.knows(&st, &peer));
         assert!(!node.sh.wanted(&st, &peer));
         assert!(st.store.get(&peer).is_none());
+        #[cfg(feature = "desktop")]
+        assert!(!auto_accept_access(&st, &peer, Access::Desktop), "removing membership must remove desktop auto-accept");
         assert!(!node.sh.guests(&st).iter().any(|guest| guest.id == peer));
+    }
+    // An existing remembered peer gains only an in-memory desktop grant too.
+    {
+        let mut st = node.sh.st.lock().unwrap();
+        st.store.add(peer).auto_accept = false;
+    }
+    node.set_account_peers(&[peer]);
+    {
+        let st = node.sh.st.lock().unwrap();
+        #[cfg(feature = "desktop")]
+        assert!(auto_accept_access(&st, &peer, Access::Desktop));
+        assert!(!st.store.get(&peer).unwrap().auto_accept);
+    }
+    node.set_account_peers(&[]);
+    {
+        let mut st = node.sh.st.lock().unwrap();
+        #[cfg(feature = "desktop")]
+        assert!(!auto_accept_access(&st, &peer, Access::Desktop));
+        st.store.get_mut(&peer).unwrap().auto_accept = true;
+        #[cfg(feature = "desktop")]
+        assert!(auto_accept_access(&st, &peer, Access::Desktop), "explicit grants survive account logout");
     }
     node.stop().await;
     let _ = std::fs::remove_dir_all(dir);

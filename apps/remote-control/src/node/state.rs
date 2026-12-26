@@ -41,8 +41,8 @@ impl super::Node {
 }
 
 impl Node {
-    /// Account membership admits discovery and normal consent prompts only.
-    /// It never writes Store or grants unattended control.
+    /// Account membership admits discovery and automatic desktop connections.
+    /// It stays in memory and never writes a permanent Store grant.
     pub fn set_account_peers(&self, peers: &[EndpointId]) {
         let mut st = self.sh.st.lock().unwrap();
         let peers: BTreeSet<_> = peers.iter().copied()

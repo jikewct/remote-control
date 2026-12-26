@@ -1375,6 +1375,14 @@ impl Access {
     }
 }
 
+/// Account membership is a session-scoped desktop grant, not a saved trust entry.
+pub(super) fn auto_accept_access(st: &St, device: &EndpointId, _access: Access) -> bool {
+    if st.store.get(device).is_some_and(|d| d.auto_accept) { return true; }
+    #[cfg(feature = "desktop")]
+    if _access == Access::Desktop && st.account_peers.contains(device) { return true; }
+    false
+}
+
 #[cfg(win_mac_desktop)]
 pub(super) fn desktop_unlocked() -> bool {
     #[cfg(windows)]
@@ -1433,7 +1441,8 @@ pub(super) fn check_access(
             }
         }
         #[cfg(linux_desktop)]
-        Access::Desktop => return st.store.get(device).map(|_| ()).ok_or(net::CLOSE_NOT_MET),
+        Access::Desktop => return (st.account_peers.contains(device) || st.store.get(device).is_some())
+            .then_some(()).ok_or(net::CLOSE_NOT_MET),
         #[cfg(win_mac_desktop)]
         Access::Desktop => {}
     }
@@ -1491,7 +1500,7 @@ fn mac_screensaver_probe_requires_trusted_desktop_locked_with_wake() {
 
 /// What admission settled under the node lock.
 enum Admitted {
-    /// A saved "my device": the slot is its own; a takeover handoff may follow.
+    /// A saved grant or current account desktop peer; a handoff may follow.
     Auto {
         shown: String,
         token: HostingToken,
@@ -1529,7 +1538,7 @@ async fn admit_inner(
         let (auto_accept, lock_control) = {
             let st = sh.st.lock().unwrap();
             (
-                device != sh.me && st.store.get(&device).is_some_and(|d| d.auto_accept),
+                device != sh.me && auto_accept_access(&st, &device, access),
                 st.settings.lock_control,
             )
         };
@@ -1561,7 +1570,7 @@ async fn admit_inner(
         check_update_handoff(&sh.pending_update)?;
         let name = sh.shown_name(&st, &device);
         let listed = st.store.get(&device).cloned();
-        let auto_accept = listed.as_ref().is_some_and(|d| d.auto_accept);
+        let auto_accept = auto_accept_access(&st, &device, access);
         hosting_over(&mut st);
         let mut evicted = None;
         let mut yielded_from = None;
