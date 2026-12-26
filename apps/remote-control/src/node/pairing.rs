@@ -623,7 +623,7 @@ impl Shared {
     /// Whether a hello from `id` is welcome without a code: it is in the
     /// device list, or it was met while the lobby is open.
     pub(super) fn knows(&self, st: &St, id: &EndpointId) -> bool {
-        st.store.get(id).is_some()
+        st.account_peers.contains(id) || st.store.get(id).is_some()
             || st.peers.get(id).is_some_and(|p| match p.met {
                 Some(Met::Code) => self.lobby_open(st),
                 Some(Met::Lan) => self.lan_open(st) && p.lan_active(),

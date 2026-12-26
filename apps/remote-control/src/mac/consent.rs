@@ -45,6 +45,7 @@ pub(crate) fn is_prompt_active() -> bool {
 pub enum Kind {
     New { via_code: bool },
     Trusted,
+    Account { terminal: bool },
     Terminal { trusted: bool, via_code: bool },
     Remember,
     Files,
@@ -128,12 +129,13 @@ pub fn ask_with_preview(name: &str, kind: Kind, wait: Duration, preview: &str) -
         (Kind::Text, false) => format!("{name} 想发送文字"),
         (Kind::Files, true) => format!("{name} wants to send files"),
         (Kind::Files, false) => format!("{name} 想给本机发送文件"),
-        (Kind::Terminal { .. }, true) => format!("{name} wants terminal / Agent control on this Mac"),
-        (Kind::Terminal { .. }, false) => format!("{name} 请求终端 / Agent 控制本机"),
+        (Kind::Terminal { .. } | Kind::Account { terminal: true }, true) => format!("{name} wants terminal / Agent control on this Mac"),
+        (Kind::Terminal { .. } | Kind::Account { terminal: true }, false) => format!("{name} 请求终端 / Agent 控制本机"),
         (_, true) => format!("{name} wants to control this Mac"),
         (_, false) => format!("{name} 请求控制本机"),
     };
     let what = match kind {
+        Kind::Account { .. } => tr("同一账号设备 · 仅允许本次连接", "Same account · Allow this connection only"),
         Kind::Trusted => tr(
             "信任设备（「始终允许」将设为我的设备，免确认远控及远程管理）",
             "Trusted device (\"Always Allow\" adds to My Devices for unattended control & management)",

@@ -270,6 +270,8 @@ struct St {
     settings: Settings,
     store: Store,
     peers: BTreeMap<EndpointId, Peer>,
+    /// Ephemeral, verified account membership supplied by the embedding Runtime.
+    account_peers: BTreeSet<EndpointId>,
     codes: Vec<Issued>,
     batch: Option<crate::batch::ActiveBatch>,
     pending_enrolls: crate::batch::PendingEnrolls,

@@ -45,6 +45,8 @@ pub enum Kind {
     /// Not in the device list: met with a connection code, or on the LAN.
     New { via_code: bool },
     Trusted,
+    /// Verified shared account; still requires the local user to approve.
+    Account { terminal: bool },
     /// Terminal / Agent control request from a trusted or temporary device.
     Terminal { trusted: bool, via_code: bool },
     /// Headless / closed-lobby request to remember each other (`meet::EVENT_ASK`).
@@ -624,14 +626,15 @@ fn draw(hwnd: HWND, p: &mut Popup) -> bool {
         (Kind::Text, false) => format!("{} 想发送文字 · {} 秒后自动拒绝", p.name, p.left_s),
         (Kind::Files, true) => format!("{} wants to send files", p.name),
         (Kind::Files, false) => format!("{} 想给本机发送文件", p.name),
-        (Kind::Terminal { .. }, true) => format!("{} wants terminal / Agent control", p.name),
-        (Kind::Terminal { .. }, false) => format!("{} 请求终端 / Agent 控制本机", p.name),
+        (Kind::Terminal { .. } | Kind::Account { terminal: true }, true) => format!("{} wants terminal / Agent control", p.name),
+        (Kind::Terminal { .. } | Kind::Account { terminal: true }, false) => format!("{} 请求终端 / Agent 控制本机", p.name),
         (_, true) => format!("{} wants to control this PC", p.name),
         (_, false) => format!("{} 请求控制本机", p.name),
     };
     // 20 from the top; lines 20.25 and 19.5 high, 4 apart.
     c.text(&g.rect([PAD, 20.0, WIDTH - PAD, 40.25]), &heading, title, look.title, false);
     let what = match p.kind {
+        Kind::Account { .. } => tr("同一账号设备 · 仅允许本次连接", "Same account · Allow this connection only"),
         Kind::Trusted => tr("信任设备", "Trusted device"),
         Kind::Terminal { trusted: true, .. } => tr(
             "信任设备 · 10 分钟内连续操作免重复确认",

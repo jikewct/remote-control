@@ -41,6 +41,30 @@ impl super::Node {
 }
 
 impl Node {
+    /// Account membership admits discovery and normal consent prompts only.
+    /// It never writes Store or grants unattended control.
+    pub fn set_account_peers(&self, peers: &[EndpointId]) {
+        let mut st = self.sh.st.lock().unwrap();
+        let peers: BTreeSet<_> = peers.iter().copied()
+            .filter(|id| *id != self.sh.me && !st.store.is_forgotten(id)).collect();
+        if st.account_peers == peers { return; }
+        let removed: Vec<_> = st.account_peers.difference(&peers).copied().collect();
+        st.account_peers = peers;
+        for id in removed {
+            if !self.sh.wanted(&st, &id) && let Some(peer) = st.peers.get_mut(&id) {
+                if let Some(conn) = peer.conn.take() { conn.close(0u32.into(), b"account membership ended"); }
+                peer.status = Status::Offline;
+                peer.since = None;
+                peer.wake.notify_one();
+            }
+        }
+        let added: Vec<_> = st.account_peers.iter().copied().collect();
+        for id in added { self.sh.ensure(&mut st, id); }
+        self.sh.guests_wake.notify_one();
+        drop(st);
+        self.sh.changed();
+    }
+
     pub(crate) fn state_generation(&self) -> u64 { *self.sh.generation.borrow() }
 
     pub(crate) async fn wait_generation(&self, last: u64, timeout: Duration) {
@@ -205,7 +229,7 @@ impl Shared {
         if self.is_stopped() {
             return false;
         }
-        if st.store.devices.iter().any(|d| d.id == *id) || st.pending_enrolls.entries.contains_key(id) {
+        if st.account_peers.contains(id) || st.store.devices.iter().any(|d| d.id == *id) || st.pending_enrolls.entries.contains_key(id) {
             return true;
         }
         let Some(p) = st.peers.get(id) else { return false };

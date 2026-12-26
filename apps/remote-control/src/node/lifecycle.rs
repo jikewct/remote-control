@@ -283,6 +283,7 @@ impl Node {
             settings,
             store,
             peers,
+            account_peers: BTreeSet::new(),
             codes,
             batch,
             pending_enrolls,

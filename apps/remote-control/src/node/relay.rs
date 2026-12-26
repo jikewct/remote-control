@@ -71,6 +71,12 @@ impl Shared {
             .listed()
             .map(|d| (d.id, Guest::new(d.id, d.name.clone(), if d.auto_accept { GuestKind::Mine } else { GuestKind::Trusted }).with_phone(d.phone).with_form(d.form)))
             .collect();
+        if !self.is_stopped() {
+            for id in &st.account_peers {
+                let name = st.peers.get(id).map(|p| p.name.clone()).unwrap_or_default();
+                m.entry(*id).or_insert_with(|| Guest::new(*id, name, GuestKind::Temp));
+            }
+        }
         if self.lobby_open(st) && !self.is_stopped() && !self.leaving.load(std::sync::atomic::Ordering::SeqCst) {
             for (id, p) in &st.peers {
                 if p.met == Some(Met::Code) {

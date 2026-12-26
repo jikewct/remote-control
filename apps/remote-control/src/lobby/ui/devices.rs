@@ -2445,6 +2445,10 @@ impl App {
         ctx.data_mut(|m| m.insert_temp(id.with("up"), ctl));
         let tap = if renaming || session.is_some() || asked || d.ask == Ask::Out {
             Tap::Nothing
+        } else if !self.host_only && !d.phone && d.account.as_ref().is_some_and(|account| account.online) {
+            // Account heartbeat is sufficient to attempt a session. The viewer
+            // performs dialing and the host's normal consent, without a grant.
+            Tap::Control
         } else if unreachable {
             Tap::Why
         } else if d.phone {

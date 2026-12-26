@@ -1646,6 +1646,7 @@ async fn admit_inner(
             let kind = match (&listed, met) {
                 (Some(_), _) if is_term => Kind::Terminal { trusted: true, via_code: false },
                 (Some(_), _) => Kind::Trusted,
+                (None, _) if st.account_peers.contains(&device) => Kind::Account { terminal: is_term },
                 (None, Some(m)) if is_term => Kind::Terminal { trusted: false, via_code: m == Met::Code },
                 (None, Some(m)) => Kind::New { via_code: m == Met::Code },
                 (None, None) => return Err(net::CLOSE_NOT_MET),

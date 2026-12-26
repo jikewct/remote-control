@@ -1922,3 +1922,35 @@ fn linux_ipc_stops_before_identity_reuse_and_preserves_replacements() -> Result<
     std::fs::remove_dir_all(dir)?;
     Ok(())
 }
+
+
+#[tokio::test]
+async fn account_membership_is_ephemeral_and_never_grants_unattended_control() {
+    let dir = temp_dir("account-membership");
+    std::fs::write(dir.join("settings.txt"), "public_relays=0\nlan_visible=0\n").unwrap();
+    let mut opts = test_options();
+    opts.key = dir.join("device.key");
+    opts.lan = false;
+    let node = Node::start(opts).await.unwrap();
+    let peer = id(91);
+    node.set_account_peers(&[peer, node.id()]);
+    {
+        let st = node.sh.st.lock().unwrap();
+        assert_eq!(st.account_peers, BTreeSet::from([peer]));
+        assert!(node.sh.knows(&st, &peer));
+        assert!(node.sh.wanted(&st, &peer));
+        assert!(st.store.get(&peer).is_none(), "membership must not create a control grant");
+        assert!(node.sh.guests(&st).iter().any(|guest| guest.id == peer));
+    }
+    assert!(node.request("peek").contains(&peer.to_string()));
+    node.set_account_peers(&[]);
+    {
+        let st = node.sh.st.lock().unwrap();
+        assert!(!node.sh.knows(&st, &peer));
+        assert!(!node.sh.wanted(&st, &peer));
+        assert!(st.store.get(&peer).is_none());
+        assert!(!node.sh.guests(&st).iter().any(|guest| guest.id == peer));
+    }
+    node.stop().await;
+    let _ = std::fs::remove_dir_all(dir);
+}

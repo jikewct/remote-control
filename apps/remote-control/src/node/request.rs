@@ -784,7 +784,7 @@ impl Node {
                 if saved_ids.contains(id) || st.store.is_forgotten(id) {
                     continue;
                 }
-                let shown = match p.met {
+                let shown = st.account_peers.contains(id) || match p.met {
                     Some(Met::Code) => !matches!(p.status, Status::Refused(_)),
                     Some(Met::Lan) => sh.lan_open(&st) && p.lan_active(),
                     Some(Met::Room) => sh.easytier_has_peer(*id),
