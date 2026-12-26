@@ -479,6 +479,12 @@ impl App {
             });
         }
         if !backend::PREVIEW { self.hotkey_settings(ui); }
+        if super::super::embedded() {
+            ui.add_space(22.0);
+            self.relays(ui, snap);
+            ui.spacing_mut().item_spacing = spacing;
+            return;
+        }
         ui.add_space(22.0);
         set_head(ui, tr("网络与发现", "Network & Discovery"), None);
         let net_hi = self.settings_highlight(ui.ctx(), SettingsTarget::NetCheck);

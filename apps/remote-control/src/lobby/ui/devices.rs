@@ -117,6 +117,11 @@ pub(super) fn sub_line(d: &Dev, session: Option<SessionInfo>) -> (String, Color3
             (pal().amber_text, false)
         }
     };
+    if let Some(account) = &d.account {
+        parts.insert(0, format!("{} {}", tr("设备码", "Code"), account.device_code));
+        parts.push(if account.online { tr("账号在线", "Account online") } else { tr("账号离线", "Account offline") }.into());
+        if matches!(d.status, Status::Offline) { parts.push(tr("远控未连接", "Remote control not connected").into()); }
+    }
     if !d.listed {
         match d.met.as_str() {
             "code" => parts.push(tr("连接码", "Code").into()),
@@ -2199,7 +2204,7 @@ impl App {
             r.clicked()
         };
         let retry = next(&mut child, DevBtn::new(tr("重试", "Retry"), DevLook::Normal, 32.0, 13.0, 14.0), "retry");
-        let check = next(
+        let check = !super::super::embedded() && next(
             &mut child,
             DevBtn::new(tr("检测网络", "Check Network"), DevLook::Primary, 32.0, 13.0, 14.0).icon(ic::BOLT),
             "check",
@@ -2452,8 +2457,11 @@ impl App {
             Tap::Nothing
         };
 
-        let can_drag = !renaming;
+        let can_drag = !renaming && d.account.is_none();
         let card = ui.interact(rect, id, if can_drag { Sense::click_and_drag() } else { Sense::click() });
+        let card = if let Some(account) = &d.account {
+            card.on_hover_text(format!("{}\n{} {}\n{}", d.name, tr("设备码", "Device code"), account.device_code, sub_line(d, session).0))
+        } else { card };
         card.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &d.name));
         if can_drag && card.dragged_by(egui::PointerButton::Primary) {
             let moved = ctx
@@ -2862,6 +2870,13 @@ impl App {
 
     /// What 「…」 and a right click on a card offer.
     pub(super) fn row_menu(&mut self, ui: &mut egui::Ui, snap: &Snap, d: &Dev) {
+        if let Some(account) = &d.account {
+            if menu_item(ui, Some(ic::COPY), tr("复制设备码", "Copy device code"), None, false, false).clicked() {
+                ui.ctx().copy_text(account.device_code.clone());
+                ui.close();
+            }
+            menu_sep(ui);
+        }
         let online = matches!(d.status, Status::Online { .. });
         let can_term = !self.host_only && !d.phone;
         if self.b.file_transfer().is_some() {
@@ -2903,7 +2918,8 @@ impl App {
                 self.toast(Tone::Err, msg);
             }
         }
-        if can_term && d.listed {
+        if d.account.is_some() { return; }
+        if can_term && d.listed && !super::super::embedded() {
             let upd_sub = if d.version.is_empty() {
                 None
             } else if crate::update::is_newer(crate::update::APP_VERSION, &d.version) {

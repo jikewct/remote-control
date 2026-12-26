@@ -79,7 +79,6 @@ pub use lifecycle::run_headless;
 #[cfg(linux_desktop)]
 pub(crate) use lifecycle::start_local;
 pub use request::call;
-#[cfg(feature = "desktop")]
 pub(crate) use request::request_timeout;
 #[cfg(feature = "desktop")]
 pub use request::{PIPE, call_here, call_here_with_wait};

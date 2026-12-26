@@ -3,6 +3,7 @@
 //! notification area: closing the window hides it, 退出 there quits.
 
 mod backend;
+mod directory;
 #[cfg(windows)]
 pub(crate) use backend::ViewerSource;
 pub(crate) use backend::OutboundEndpoint;
@@ -259,6 +260,8 @@ pub fn run(a: LobbyArgs) -> Result<()> {
     }
     #[cfg(unix)]
     let Some(_lobby_lock) = first_lobby(&key, a.hidden)? else { return Ok(()) };
+    #[cfg(feature = "embedded")]
+    crate::embedded::connect_lobby()?;
     #[cfg(windows)]
     if leave_own_console(&log) {
         let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
@@ -291,7 +294,7 @@ pub fn run(a: LobbyArgs) -> Result<()> {
         crate::power::stay_awake_on_mains();
     }
     #[cfg(win_mac_desktop)]
-    let deploy_outcome = if !backend::PREVIEW {
+    let deploy_outcome = if !backend::PREVIEW && !embedded() {
         crate::deploy::maybe_apply_adjacent_deploy_toml(&key)
     } else {
         None
@@ -320,4 +323,31 @@ pub fn run(a: LobbyArgs) -> Result<()> {
     b.flush_undoables();
     b.goodbye(net::CLOSE_STOPPED);
     r
+}
+
+// These hooks leave standalone rc builds unchanged.
+pub(crate) fn embedded() -> bool {
+    #[cfg(feature = "embedded")]
+    { return crate::embedded::lobby_key().is_some(); }
+    #[cfg(not(feature = "embedded"))]
+    false
+}
+
+pub(crate) fn embedded_request(line: &str) -> Option<Result<String>> {
+    #[cfg(feature = "embedded")]
+    { return crate::embedded::lobby_reply(line); }
+    #[cfg(not(feature = "embedded"))]
+    { let _ = line; None }
+}
+
+fn stop_embedded() {
+    #[cfg(feature = "embedded")]
+    crate::embedded::stop_lobby();
+}
+
+#[cfg(feature = "embedded")]
+impl LobbyArgs {
+    pub(crate) fn embedded(key: PathBuf) -> Self {
+        Self { key: Some(key), no_lan: true, own_node: true, ..Default::default() }
+    }
 }

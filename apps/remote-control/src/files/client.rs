@@ -39,7 +39,14 @@ struct Client {
 
 #[cfg(feature = "desktop")]
 pub(crate) fn service_policy(cmd: &FileCommand) -> Result<Option<Vec<TransferSnapshot>>> {
-    let reply = crate::node::call_here(&format!("file-action\t{}", serde_json::to_string(cmd)?))?;
+    let line = format!("file-action\t{}", serde_json::to_string(cmd)?);
+    #[cfg(feature = "embedded")]
+    let reply = match crate::embedded::lobby_reply(&line) {
+        Some(reply) => reply?,
+        None => crate::node::call_here(&line)?,
+    };
+    #[cfg(not(feature = "embedded"))]
+    let reply = crate::node::call_here(&line)?;
     if let Some(e) = reply.strip_prefix("err\t") { bail!("{e}"); }
     Ok(serde_json::from_str(reply.strip_prefix("ok\t").context("invalid file policy response")?)?)
 }

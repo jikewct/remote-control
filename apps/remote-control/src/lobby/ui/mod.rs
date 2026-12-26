@@ -400,7 +400,7 @@ pub fn run(b: Backend, hidden: bool) -> anyhow::Result<()> {
                 b,
                 page: Page::Devices,
                 active_group: None,
-                offline_expanded: false,
+                offline_expanded: super::embedded(),
                 extra_groups: Vec::new(),
                 group_edit: None,
                 dragging_dev: None,
@@ -678,6 +678,7 @@ impl host::LobbyApp for App {
         if ctx.input(|i| i.key_pressed(egui::Key::F8)) {
             self.b.preview_ctlbar("台式机");
         }
+        if super::embedded() { ctx.request_repaint_after(Duration::from_secs(1)); }
         let snap = self.b.snap();
         if !std::ptr::eq(self.snapshot_ref.as_ptr(), Arc::as_ptr(&snap)) {
             self.snapshot_ref = Arc::downgrade(&snap);
@@ -1379,6 +1380,7 @@ mod tests {
 
     fn test_device(phone: bool, status: Status) -> Dev {
         Dev {
+            account: None,
             id: iroh::SecretKey::from_bytes(&[7u8; 32]).public(),
             listed: true,
             auto: true,

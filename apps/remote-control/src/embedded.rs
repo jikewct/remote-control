@@ -37,18 +37,21 @@ pub(crate) fn set_viewer(key: PathBuf, request: NodeRequest) -> Result<()> {
 
 #[cfg(feature = "desktop")]
 pub(crate) fn viewer_key() -> Option<&'static Path> {
-    VIEWER.get().map(|context| context.key.as_path())
+    VIEWER.get().map(|context| context.key.as_path()).or_else(lobby_key)
 }
 
 #[cfg(feature = "desktop")]
 pub(crate) fn viewer_reply(request: &str) -> Option<Result<String>> {
-    Some((VIEWER.get()?.request)(request))
+    match VIEWER.get() {
+        Some(context) => Some((context.request)(request)),
+        None => lobby_reply(request),
+    }
 }
 
 #[cfg(feature = "desktop")]
 pub(crate) fn open_terminal(id: EndpointId) -> Result<()> {
     use std::process::{Command, Stdio};
-    let key = viewer_key().ok_or_else(|| anyhow::anyhow!("missing embedded viewer identity"))?;
+    let key = viewer_key().ok_or_else(|| anyhow::anyhow!("missing embedded identity"))?;
     let exe = std::env::current_exe()?;
     let args = [
         std::ffi::OsString::from("__rc-shell"),
@@ -286,4 +289,103 @@ pub fn host_process<T: Send + 'static>(run: impl FnOnce() -> T + Send + 'static)
     {
         run()
     }
+}
+
+/// An application's lobby owns the main thread; its node belongs to the application.
+/// `connect` runs only after acquiring the lobby's single-instance lock.
+#[cfg(feature = "desktop")]
+pub struct LobbyOptions {
+    pub key: PathBuf,
+    pub connect: Arc<dyn Fn() -> Result<NodeRequest> + Send + Sync>,
+    /// Must be idempotent. Stop only nodes created by this lobby, never an attached host.
+    pub shutdown: Arc<dyn Fn() + Send + Sync>,
+    /// Nonblocking account-directory snapshot; HTTP and session access stay in the application.
+    pub directory: Option<Arc<dyn Fn() -> LobbyDirectory + Send + Sync>>,
+    pub refresh_directory: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+#[cfg(feature = "desktop")]
+struct LobbyContext {
+    options: LobbyOptions,
+    request: std::sync::OnceLock<NodeRequest>,
+}
+
+#[cfg(feature = "desktop")]
+static LOBBY: std::sync::OnceLock<LobbyContext> = std::sync::OnceLock::new();
+
+#[cfg(feature = "desktop")]
+pub fn lobby(options: LobbyOptions) -> Result<()> {
+    let key = options.key.clone();
+    LOBBY.set(LobbyContext { options, request: Default::default() })
+        .map_err(|_| anyhow::anyhow!("an embedded lobby is already running"))?;
+    crate::setup_process();
+    let result = crate::lobby::run(crate::lobby::LobbyArgs::embedded(key));
+    stop_lobby();
+    result
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) fn lobby_key() -> Option<&'static Path> {
+    Some(LOBBY.get()?.options.key.as_path())
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) fn connect_lobby() -> Result<()> {
+    if let Some(context) = LOBBY.get() {
+        let request = (context.options.connect)()?;
+        check_node(&request)?;
+        context.request.set(request).map_err(|_| anyhow::anyhow!("lobby already connected"))?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) fn lobby_reply(line: &str) -> Option<Result<String>> {
+    let context = LOBBY.get()?;
+    Some(context.request.get().ok_or_else(|| anyhow::anyhow!("lobby node is not connected"))
+        .and_then(|request| request(line)))
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) fn stop_lobby() {
+    if let Some(context) = LOBBY.get() { (context.options.shutdown)(); }
+}
+
+#[cfg(feature = "desktop")]
+pub fn check_node(request: &NodeRequest) -> Result<()> {
+    crate::node::Node::check_local_ipc_version(|line| request(line))
+}
+
+/// Preserve the node's bounded long-poll and connection-code operation budgets.
+pub fn request_timeout(request: &str, default: std::time::Duration) -> std::time::Duration {
+    crate::node::request_timeout(request, default)
+}
+
+/// Account membership is display metadata, never a remote-control grant.
+#[cfg(feature = "desktop")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LobbyDevice {
+    pub endpoint_id: String,
+    pub device_code: String,
+    pub name: String,
+    pub platform: String,
+    pub online: bool,
+}
+
+#[cfg(feature = "desktop")]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LobbyDirectory {
+    pub devices: Vec<LobbyDevice>,
+    pub message: String,
+    pub refreshing: bool,
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) fn lobby_directory() -> Option<LobbyDirectory> {
+    Some((LOBBY.get()?.options.directory.as_ref()?)())
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) fn refresh_lobby_directory() {
+    if let Some(refresh) = LOBBY.get().and_then(|c| c.options.refresh_directory.as_ref()) { refresh(); }
 }

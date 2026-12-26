@@ -34,6 +34,9 @@ pub struct Snap {
     /// Local hardware form factor (`rc_proto::proto::FORM_*`).
     pub form: u8,
     pub name: String,
+    pub account_self: Option<super::directory::AccountDevice>,
+    pub directory_message: String,
+    pub directory_refreshing: bool,
     /// The name set in the settings (empty: the computer name).
     pub set_name: String,
     pub public: bool,
@@ -170,6 +173,7 @@ pub enum Status {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Dev {
     pub id: EndpointId,
+    pub account: Option<super::directory::AccountDevice>,
     pub listed: bool,
     pub auto: bool,
     /// Met this run: "lan", "code" or "-".
@@ -358,6 +362,7 @@ fn parse_snap(text: &str) -> Result<(Snap, bool, bool, bool)> {
                 };
                 s.devs.push(Dev {
                     id,
+                    account: None,
                     listed: f[2] == "1",
                     auto: f[3] == "1",
                     met: g(4),
@@ -816,6 +821,7 @@ struct Sh {
     file_task_peers: Mutex<BTreeSet<EndpointId>>,
     file_jobs_peers: Mutex<BTreeSet<EndpointId>>,
     snap: Mutex<Arc<Snap>>,
+    directory_snap: Mutex<Option<Arc<Snap>>>,
     /// Bumped before mutations and explicit refreshes so older in-flight polls
     /// never overwrite fresher snapshots.
     snap_gen: AtomicU64,
@@ -1158,6 +1164,7 @@ impl Sh {
 
     /// One request to the node; the answer's text, or the node's error.
     fn request(&self, line: &str) -> Result<String> {
+        if let Some(reply) = super::embedded_request(line) { return parse_node_reply(&reply?); }
         // The node may wait for the network (the own relay): not under the lock.
         let local = match &*self.mode.lock().unwrap() {
             Mode::Local(n, _) => Some(n.clone()),
@@ -1425,6 +1432,7 @@ impl Sh {
     }
 
     fn refresh_service_cache(&self) -> bool {
+        if super::embedded() { return false; }
         let state = install::service_running();
         let installed = state.is_some();
         let running = state == Some(true);
@@ -1454,7 +1462,7 @@ impl Sh {
     /// Mac the lobby is the host: it starts at login as the setting says
     /// (once the node's settings are known), from where it is now.
     fn sync_autostart(&self, status: &mut AutostartStatus) -> bool {
-        if PREVIEW {
+        if PREVIEW || super::embedded() {
             return true;
         }
         let Ok(me) = install::live_exe() else { return true };
@@ -1523,7 +1531,7 @@ impl Sh {
             {
                 last_autostart_check = Instant::now();
             }
-            if last_mode_check.elapsed() >= Duration::from_secs(1) {
+            if !super::embedded() && last_mode_check.elapsed() >= Duration::from_secs(1) {
                 last_mode_check = Instant::now();
                 let mode = match &*self.mode.lock().unwrap() {
                     Mode::Local(..) => 0,
@@ -1733,6 +1741,7 @@ impl Backend {
             file_task_peers: Mutex::default(),
             file_jobs_peers: Mutex::default(),
             snap: Mutex::default(),
+            directory_snap: Mutex::default(),
             snap_gen: AtomicU64::new(0),
             trouble: Mutex::new(Some(crate::i18n::tr("正在启动…", "Starting up…").into())),
             repaint: Mutex::default(),
@@ -1792,7 +1801,9 @@ impl Backend {
         if cached_hevc_hint(Some(&()), &sh.view_args).is_some() {
             start_hevc_probe(sh.hevc_caps.clone());
         }
-        if !own_node && service_up() {
+        if super::embedded() {
+            sh.start_remote();
+        } else if !own_node && service_up() {
             log!("lobby: the service runs: talking to it");
             sh.start_remote();
         } else {
@@ -1802,7 +1813,7 @@ impl Backend {
         let s2 = sh.clone();
         std::thread::Builder::new().name("lobby-poll".into()).spawn(move || s2.poll())?;
         // `remote-control ctl` reaches the node in this process here.
-        if own_node {
+        if own_node || super::embedded() {
             return Ok(Backend { sh });
         }
         let s3 = sh.clone();
@@ -1886,7 +1897,24 @@ impl Backend {
     }
 
     pub fn snap(&self) -> Arc<Snap> {
-        Arc::clone(&self.sh.snap.lock().unwrap())
+        let local = Arc::clone(&self.sh.snap.lock().unwrap());
+        #[cfg(feature = "embedded")]
+        if let Some(directory) = crate::embedded::lobby_directory() {
+            let mut combined = (*local).clone();
+            super::directory::merge(&mut combined, directory);
+            // Stable identity matters to connection-code age/countdown rendering.
+            let mut cached = self.sh.directory_snap.lock().unwrap();
+            if let Some(snapshot) = cached.as_ref() && **snapshot == combined { return snapshot.clone(); }
+            let snapshot = Arc::new(combined);
+            *cached = Some(snapshot.clone());
+            return snapshot;
+        }
+        local
+    }
+
+    pub fn refresh_directory(&self) {
+        #[cfg(feature = "embedded")]
+        crate::embedded::refresh_lobby_directory();
     }
 
     pub(super) fn text_target_online(&self, id: EndpointId) -> Option<bool> {
@@ -2072,6 +2100,7 @@ impl Backend {
     }
 
     pub fn ensure_controller_current(&self) -> Result<()> {
+        anyhow::ensure!(!super::embedded(), "updates are managed by the embedding application");
         self.sh.rt.block_on(crate::update::ensure_controller_current())
     }
 
@@ -2608,13 +2637,14 @@ impl Backend {
         self.flush_undoables();
         let remote = matches!(*self.sh.mode.lock().unwrap(), Mode::Remote(_));
         self.goodbye(net::CLOSE_STOPPED);
-        if remote {
+        if remote && !super::embedded() {
             *self.sh.busy.lock().unwrap() = Some(crate::i18n::tr("正在退出", "Quitting…").into());
             match install::stop_service_now() {
                 Ok(()) => log!("lobby: quit: the service stopped"),
                 Err(e) => log!("lobby: quit: stopping the service: {e:#}"),
             }
         }
+        super::stop_embedded();
         crate::goaway::done();
         std::process::exit(0);
     }
@@ -2638,6 +2668,10 @@ impl Backend {
     /// service's go on). The service forgets the temporary devices now
     /// instead of when the snapshots stop coming.
     pub fn goodbye(&self, code: u32) {
+        if super::embedded() {
+            let _ = self.sh.request(&format!("lobby-closed\t{}", self.sh.window_id()));
+            return;
+        }
         let node = match &*self.sh.mode.lock().unwrap() {
             Mode::Local(n, _) => Some(n.clone()),
             Mode::Remote(_) => {
@@ -2658,6 +2692,7 @@ impl Backend {
             let _ = tokio::task::spawn_blocking(move || {
                 b.flush_undoables();
                 b.goodbye(code);
+                super::stop_embedded();
                 crate::goaway::done();
                 std::process::exit(0);
             })
@@ -2877,6 +2912,7 @@ fn session(sh: &Arc<Sh>, id: EndpointId, name: &str, click_at: Instant) -> Resul
         args.push("--no-public".into());
     }
     args.extend(sh.view_args.iter().cloned());
+    if super::embedded() { args[0] = "__rc-view".into(); }
     let log_path = sh.key.with_file_name(format!("session-{}.log", id.fmt_short()));
     log!("lobby: session to {name}: {}", args.join(" "));
     if sh.sessions.lock().unwrap().get(&id).is_some_and(|e| e.cancelled) {
@@ -3513,6 +3549,7 @@ mod tests {
     fn can_remote_update_allows_windows_and_macos_desktops_only() {
         use rc_proto::proto::*;
         let make = |listed, phone, platform| Dev {
+            account: None,
             id: SecretKey::from_bytes(&[10u8; 32]).public(),
             listed,
             auto: false,

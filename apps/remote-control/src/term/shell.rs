@@ -217,6 +217,8 @@ pub fn open_for_session() {
 /// A terminal window with `remote-control shell` to `id`: Windows Terminal, else a console window.
 #[cfg(windows)]
 pub fn open_window(id: iroh::EndpointId, _name: &str) -> Result<()> {
+    #[cfg(all(feature = "embedded", feature = "desktop"))]
+    if crate::embedded::lobby_key().is_some() { return crate::embedded::open_terminal(id); }
     use std::os::windows::process::CommandExt;
     use std::process::Stdio;
     const CREATE_NEW_CONSOLE: u32 = 0x10;
@@ -263,6 +265,8 @@ pub fn open_window(id: iroh::EndpointId, _name: &str) -> Result<()> {
 /// macOS: a Terminal window with `remote-control shell` to `id`.
 #[cfg(all(target_os = "macos", feature = "desktop"))]
 pub fn open_window(id: iroh::EndpointId, _name: &str) -> Result<()> {
+    #[cfg(all(feature = "embedded", feature = "desktop"))]
+    if crate::embedded::lobby_key().is_some() { return crate::embedded::open_terminal(id); }
     use std::process::Stdio;
     let exe = crate::install::live_exe()?;
     let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
@@ -284,6 +288,8 @@ pub fn open_window(id: iroh::EndpointId, _name: &str) -> Result<()> {
 /// Linux: open a terminal emulator running `remote-control shell <id>`.
 #[cfg(all(target_os = "linux", feature = "desktop"))]
 pub fn open_window(id: iroh::EndpointId, _name: &str) -> Result<()> {
+    #[cfg(all(feature = "embedded", feature = "desktop"))]
+    if crate::embedded::lobby_key().is_some() { return crate::embedded::open_terminal(id); }
     use std::process::Stdio;
     let exe = crate::install::live_exe()?;
     let id = id.to_string();

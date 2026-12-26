@@ -101,6 +101,7 @@ impl NetCheck {
 
 impl App {
     pub(super) fn start_net_check(&self, ctx: &egui::Context, snap: &Snap, public_override: Option<bool>, lan_override: Option<bool>) {
+        if super::super::embedded() { return; }
         let own_relays = snap
             .relays
             .iter()

@@ -735,7 +735,8 @@ impl App {
             p.rect(av, av_r, av_bg, Stroke::new(1.0, av_edge), StrokeKind::Inside);
             glyph(p, av.center(), self_form_icon(snap.form), 17.0, av_fg);
             let x = av.right() + 12.0;
-            let name = if snap.name.is_empty() { "…" } else { &snap.name };
+            let account_name = snap.account_self.as_ref().map(|d| d.name.as_str()).unwrap_or(&snap.name);
+            let name = if account_name.is_empty() { "…" } else { account_name };
             let g = one_line(ui, name, bold(16.0), pal().text, rect.right() - x - 8.0);
             p.galley(pos2(x, rect.top() + 19.3 - g.size().y / 2.0), g, pal().text);
             let state = if snap.me.is_empty() {
@@ -754,11 +755,12 @@ impl App {
                 #[cfg(not(target_os = "macos"))]
                 { tr("本机", "This PC") }
             };
-            p.text(pos2(x, rect.top() + 38.0), Align2::LEFT_CENTER, state, font(12.0), pal().text2);
+            let account_state = snap.account_self.as_ref().map(|d| format!("{state} · {}", d.device_code));
+            p.text(pos2(x, rect.top() + 38.0), Align2::LEFT_CENTER, account_state.as_deref().unwrap_or(state), font(12.0), pal().text2);
         });
         if me
             .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(tr("点击前往设置修改设备名称", "Click to change device name in Settings"))
+            .on_hover_text(if snap.account_self.is_some() { tr("名称来自账号设备目录；点击查看本机设置", "Name from the account directory; click for local settings") } else { tr("点击前往设置修改设备名称", "Click to change device name in Settings") })
             .clicked()
         {
             self.jump_settings(SettingsTarget::SelfName);
@@ -771,18 +773,18 @@ impl App {
         let ind = ui.painter().add(egui::Shape::Noop);
         let dev = nav(ui, ic::DEVICES, tr("设备", "Devices"), self.page == Page::Devices, None);
         ui.add_space(3.0);
-        let plg = nav(ui, ic::PLUGIN, tr("插件", "Plugins"), self.page == Page::Plugins, None);
+        let plg = (!super::super::embedded()).then(|| nav(ui, ic::PLUGIN, tr("插件", "Plugins"), self.page == Page::Plugins, None));
         ui.add_space(3.0);
         let set = nav(ui, ic::GEAR, tr("设置", "Settings"), self.page == Page::Settings, None);
         let active_rect = Some(match self.page {
             Page::Devices => dev.rect,
-            Page::Plugins => plg.rect,
+            Page::Plugins => plg.as_ref().map_or(dev.rect, |response| response.rect),
             Page::Settings => set.rect,
         });
         if dev.clicked() {
             self.set_page(Page::Devices);
         }
-        if plg.clicked() {
+        if plg.is_some_and(|response| response.clicked()) {
             self.set_page(Page::Plugins);
         }
         if set.clicked() {
@@ -847,6 +849,14 @@ impl App {
     pub(super) fn banners(&mut self, ui: &mut egui::Ui, snap: &Snap) {
         // `.banner { margin-bottom: 20px }`.
         const GAP: f32 = 20.0;
+        if !snap.directory_message.is_empty() {
+            banner(ui, Tint::Blue, if snap.directory_refreshing { Lead::Spin } else { Lead::Icon(ic::DEVICES) }, &snap.directory_message, |ui| {
+                if Btn::new(tr("刷新", "Refresh")).enabled(!snap.directory_refreshing).show(ui).clicked() {
+                    self.b.refresh_directory();
+                }
+            });
+            ui.add_space(GAP);
+        }
         #[cfg(target_os = "macos")]
         self.mac_permission_card(ui, GAP);
 
@@ -901,7 +911,7 @@ impl App {
         let retired = self.b.retired();
         let idle = self.b.busy().is_none();
         let other = !retired && idle && self.b.service_other() && !self.update_later;
-        let suggest = !retired && idle && !other && snap.suggest.is_some() && snap.hosting.is_none();
+        let suggest = !super::super::embedded() && !retired && idle && !other && snap.suggest.is_some() && snap.hosting.is_none();
         dev_reveal(ui, Id::new("card-suggest"), suggest, GAP, |ui| {
             banner(
                 ui,
