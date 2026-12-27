@@ -3,7 +3,9 @@ use super::session::run_connected;
 
 /// The session's own key and its device proof (see `ident`).
 fn session_key(a: &ViewArgs) -> Result<(SecretKey, String)> {
-    let mut lines = std::io::stdin().lines();
+    // Stdin::lines locks stdin immediately. A managed viewer reserves that lock
+    // for parent EOF, so only acquire it when a grant or proof is actually read.
+    let mut lines = std::iter::once_with(|| std::io::stdin().lines()).flatten();
     if a.private_display {
         let grant = lines.next().transpose()?.ok_or_else(|| anyhow!("missing private display grant"))?;
         if grant.parse::<EndpointId>().is_err() { bail!("invalid private display grant"); }

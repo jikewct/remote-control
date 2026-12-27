@@ -167,6 +167,10 @@ pub struct EmbeddedView {
 
 #[cfg(feature = "embedded")]
 impl EmbeddedView {
+    pub fn uses_stdin(&self) -> bool {
+        self.args.proof_stdin || self.args.private_display || self.args.popout_pipe
+    }
+
     pub fn key(&self) -> Result<&std::path::Path> {
         self.args.key.as_deref().ok_or_else(|| anyhow!("embedded view requires --key"))
     }
