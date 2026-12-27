@@ -40,8 +40,18 @@ impl super::Node {
     }
 }
 
+impl St {
+    pub(super) fn trusted_controller(&self, id: &EndpointId) -> bool {
+        self.account_peers.contains(id) || self.store.get(id).is_some_and(|d| d.auto_accept)
+    }
+}
+
 impl Node {
-    /// Account membership admits discovery and automatic desktop connections.
+    pub fn is_account_peer(&self, id: &EndpointId) -> bool {
+        self.sh.st.lock().unwrap().account_peers.contains(id)
+    }
+
+    /// Account membership grants access for the current directory snapshot.
     /// It stays in memory and never writes a permanent Store grant.
     pub fn set_account_peers(&self, peers: &[EndpointId]) {
         let mut st = self.sh.st.lock().unwrap();

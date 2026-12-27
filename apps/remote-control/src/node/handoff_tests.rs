@@ -1925,7 +1925,7 @@ fn linux_ipc_stops_before_identity_reuse_and_preserves_replacements() -> Result<
 
 
 #[tokio::test]
-async fn account_membership_auto_accepts_only_desktop_and_is_ephemeral() {
+async fn account_membership_auto_accepts_all_access_and_is_ephemeral() {
     use super::hosting::{Access, auto_accept_access};
     let dir = temp_dir("account-membership");
     std::fs::write(dir.join("settings.txt"), "public_relays=0\nlan_visible=0\n").unwrap();
@@ -1950,7 +1950,9 @@ async fn account_membership_auto_accepts_only_desktop_and_is_ephemeral() {
             assert_eq!(super::hosting::check_access(&st, &peer, Access::Desktop, || true), Ok(()));
         }
         for access in [Access::Shell, Access::Command, Access::AdminWrite] {
-            assert!(!auto_accept_access(&st, &peer, access));
+            assert!(auto_accept_access(&st, &peer, access));
+            assert_eq!(super::hosting::check_access(&st, &peer, access, || true), Ok(()));
+            assert!(!auto_accept_access(&st, &id(92), access));
         }
         assert!(node.sh.guests(&st).iter().any(|guest| guest.id == peer));
     }
@@ -1963,6 +1965,7 @@ async fn account_membership_auto_accepts_only_desktop_and_is_ephemeral() {
         assert!(st.store.get(&peer).is_none());
         #[cfg(feature = "desktop")]
         assert!(!auto_accept_access(&st, &peer, Access::Desktop), "removing membership must remove desktop auto-accept");
+        assert!(!st.trusted_controller(&peer));
         assert!(!node.sh.guests(&st).iter().any(|guest| guest.id == peer));
     }
     // An existing remembered peer gains only an in-memory desktop grant too.

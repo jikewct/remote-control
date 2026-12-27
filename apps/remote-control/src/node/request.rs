@@ -1291,7 +1291,7 @@ impl Shared {
     pub(super) async fn handle_admin(self: &Arc<Self>, from: EndpointId, kind: u8, payload: String) -> Msg {
         let authorized = {
             let st = self.st.lock().unwrap();
-            st.store.get(&from).is_some_and(|d| d.auto_accept)
+            st.trusted_controller(&from)
         };
         if !authorized {
             return Msg::AdminResp {

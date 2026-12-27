@@ -451,7 +451,8 @@ enum FileAccess {
 }
 
 fn outbound_file_access(sh: &Shared, st: &St, peer: EndpointId) -> Result<FileAccess, u32> {
-    outbound_grant(sh.me, sh.is_stopped(), &st.store, peer, sh.knows(st, &peer))
+    let grant = outbound_grant(sh.me, sh.is_stopped(), &st.store, peer, sh.knows(st, &peer))?;
+    Ok(if st.account_peers.contains(&peer) { FileAccess::Own } else { grant })
 }
 
 fn outbound_grant(
@@ -486,7 +487,7 @@ async fn file_access(sh: &Shared, peer: EndpointId) -> Result<(FileAccess, std::
     let unlocked = {
         let allow_locked = {
             let st = sh.st.lock().unwrap();
-            st.settings.lock_control && st.store.get(&peer).is_some_and(|d| d.auto_accept)
+            st.settings.lock_control && st.trusted_controller(&peer)
         };
         // Skipping the probe must not count as unlocked if the grant changes.
         !allow_locked && file_desktop_unlocked().await
@@ -501,7 +502,7 @@ fn file_grant(sh: &Shared, st: &St, peer: EndpointId) -> Result<FileAccess, u32>
     if peer == sh.me || sh.is_stopped() || st.store.is_forgotten(&peer) {
         return Err(net::CLOSE_NOT_MET);
     }
-    if st.settings.lock_control && st.store.get(&peer).is_some_and(|d| d.auto_accept) {
+    if st.settings.lock_control && st.trusted_controller(&peer) {
         Ok(FileAccess::Own)
     } else {
         Err(net::CLOSE_LOCKED)
@@ -514,7 +515,7 @@ fn file_grant(sh: &Shared, st: &St, peer: EndpointId, #[cfg(linux_desktop)] unlo
         return Err(net::CLOSE_NOT_MET);
     }
     let saved = st.store.get(&peer);
-    let own = saved.is_some_and(|d| d.auto_accept);
+    let own = st.trusted_controller(&peer);
     #[cfg(windows)]
     let unlocked = desktop::session_locked(sh.opts.service) == Some(false) && desktop::user_desktop_shown();
     #[cfg(target_os = "macos")]
@@ -1380,12 +1381,8 @@ impl Access {
     }
 }
 
-/// Account membership is a session-scoped desktop grant, not a saved trust entry.
 pub(super) fn auto_accept_access(st: &St, device: &EndpointId, _access: Access) -> bool {
-    if st.store.get(device).is_some_and(|d| d.auto_accept) { return true; }
-    #[cfg(feature = "desktop")]
-    if _access == Access::Desktop && st.account_peers.contains(device) { return true; }
-    false
+    st.trusted_controller(device)
 }
 
 #[cfg(win_mac_desktop)]
@@ -1428,11 +1425,13 @@ pub(super) fn check_access(
 ) -> Result<(), u32> {
     match access {
         Access::AdminWrite => {
-            let saved = st.store.get(device).ok_or(net::CLOSE_NOT_MET)?;
-            if !saved.auto_accept { return Err(net::CLOSE_LOCKED); }
+            if !st.trusted_controller(device) {
+                st.store.get(device).ok_or(net::CLOSE_NOT_MET)?;
+                return Err(net::CLOSE_LOCKED);
+            }
         }
         Access::Shell | Access::Command => {
-            if !st.store.get(device).is_some_and(|d| d.auto_accept) {
+            if !st.trusted_controller(device) {
                 #[cfg(win_mac_desktop)]
                 {
                     if !unlocked() { return Err(net::CLOSE_LOCKED); }
@@ -1505,7 +1504,7 @@ fn mac_screensaver_probe_requires_trusted_desktop_locked_with_wake() {
 
 /// What admission settled under the node lock.
 enum Admitted {
-    /// A saved grant or current account desktop peer; a handoff may follow.
+    /// A saved grant or current account peer; a handoff may follow.
     Auto {
         shown: String,
         token: HostingToken,
