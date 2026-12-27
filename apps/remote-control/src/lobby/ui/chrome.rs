@@ -737,7 +737,13 @@ impl App {
             let x = av.right() + 12.0;
             let account_name = snap.account_self.as_ref().map(|d| d.name.as_str()).unwrap_or(&snap.name);
             let name = if account_name.is_empty() { "…" } else { account_name };
-            let g = one_line(ui, name, bold(16.0), pal().text, rect.right() - x - 8.0);
+            let mut name_right = rect.right() - 8.0;
+            if snap.signed_out {
+                let label = p.text(pos2(name_right, rect.top() + 19.3), Align2::RIGHT_CENTER,
+                    tr("未登录", "Signed out"), font(12.0), pal().text2);
+                name_right = label.left() - 6.0;
+            }
+            let g = one_line(ui, name, bold(16.0), pal().text, name_right - x);
             p.galley(pos2(x, rect.top() + 19.3 - g.size().y / 2.0), g, pal().text);
             let state = if snap.me.is_empty() {
                 #[cfg(target_os = "macos")]
@@ -755,8 +761,8 @@ impl App {
                 #[cfg(not(target_os = "macos"))]
                 { tr("本机", "This PC") }
             };
-            let account_state = snap.account_self.as_ref().map(|d| format!("{state} · {}", d.device_code));
-            p.text(pos2(x, rect.top() + 38.0), Align2::LEFT_CENTER, account_state.as_deref().unwrap_or(state), font(12.0), pal().text2);
+            let local_state = snap.local_device_code.as_ref().map(|code| format!("{state} · {code}"));
+            p.text(pos2(x, rect.top() + 38.0), Align2::LEFT_CENTER, local_state.as_deref().unwrap_or(state), font(12.0), pal().text2);
         });
         if me
             .on_hover_cursor(egui::CursorIcon::PointingHand)

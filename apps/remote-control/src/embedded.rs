@@ -331,6 +331,8 @@ pub struct LobbyDevice {
 #[cfg(feature = "desktop")]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LobbyDirectory {
+    pub local_device_code: Option<String>,
+    pub signed_out: bool,
     pub devices: Vec<LobbyDevice>,
     pub message: String,
     pub refreshing: bool,

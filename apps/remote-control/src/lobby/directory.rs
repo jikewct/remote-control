@@ -11,6 +11,8 @@ pub struct AccountDevice {
 
 #[cfg(feature = "embedded")]
 pub(super) fn merge(snapshot: &mut Snap, directory: crate::embedded::LobbyDirectory) {
+    snapshot.local_device_code = directory.local_device_code;
+    snapshot.signed_out = directory.signed_out;
     snapshot.directory_message = directory.message;
     snapshot.directory_refreshing = directory.refreshing;
     let mut seen = std::collections::BTreeSet::new();
@@ -62,12 +64,22 @@ mod tests {
     }
 
     #[test]
+    fn signed_out_sidebar_keeps_local_code_without_an_account_device() {
+        let mut snap = Snap::default();
+        merge(&mut snap, LobbyDirectory {
+            local_device_code: Some("0703525813".into()), signed_out: true, ..Default::default()
+        });
+        assert_eq!(snap.local_device_code.as_deref(), Some("0703525813"));
+        assert!(snap.signed_out && snap.account_self.is_none() && snap.devs.is_empty());
+    }
+
+    #[test]
     fn merge_keeps_self_in_sidebar_and_shows_offline_account_devices_without_authorizing_them() {
         let me = device(1, "My Mac");
         let mut peer = device(2, "local-test");
         peer.online = false;
         let mut snap = Snap { me: me.endpoint_id.clone(), name: "local name".into(), ..Default::default() };
-        merge(&mut snap, LobbyDirectory { devices: vec![me, peer.clone(), peer], message: "Account devices".into(), refreshing: false });
+        merge(&mut snap, LobbyDirectory { devices: vec![me, peer.clone(), peer], message: "Account devices".into(), ..Default::default() });
         assert_eq!(snap.name, "local name");
         assert_eq!(snap.account_self.unwrap().device_code, "0000000001");
         assert_eq!(snap.devs.len(), 1);

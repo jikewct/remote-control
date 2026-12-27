@@ -35,6 +35,8 @@ pub struct Snap {
     pub form: u8,
     pub name: String,
     pub account_self: Option<super::directory::AccountDevice>,
+    pub local_device_code: Option<String>,
+    pub signed_out: bool,
     pub directory_message: String,
     pub directory_refreshing: bool,
     /// The name set in the settings (empty: the computer name).
