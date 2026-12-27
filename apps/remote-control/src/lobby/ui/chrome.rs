@@ -853,6 +853,8 @@ impl App {
     /// What is going on now, above the device list; each banner folds away
     /// when it no longer holds.
     pub(super) fn banners(&mut self, ui: &mut egui::Ui, snap: &Snap) {
+        #[cfg(feature = "embedded")]
+        crate::embedded::draw_lobby_panel(ui);
         // `.banner { margin-bottom: 20px }`.
         const GAP: f32 = 20.0;
         if !snap.directory_message.is_empty() {

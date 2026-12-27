@@ -329,6 +329,7 @@ impl Drop for TermLease {
 }
 
 struct Shared {
+    application: std::sync::OnceLock<ApplicationHandler>,
     opts: Options,
     #[cfg(feature = "desktop")]
     easytier: Arc<crate::plugin_easytier::Plugin>,
@@ -390,6 +391,20 @@ struct Shared {
 #[derive(Clone)]
 pub struct Node {
     sh: Arc<Shared>,
+}
+
+const APPLICATION_ALPN: &[u8] = b"aidesk/project/1";
+type ApplicationHandler = Arc<dyn Fn(Connection) + Send + Sync>;
+
+impl Node {
+    /// The embedding application is responsible for authorizing the authenticated peer.
+    pub fn set_application_handler(&self, handler: ApplicationHandler) -> Result<()> {
+        self.sh.application.set(handler).map_err(|_| anyhow!("application handler already set"))
+    }
+
+    pub async fn dial_application(&self, target: EndpointId) -> Result<Connection> {
+        hosting::dial_fresh(&self.sh, target, APPLICATION_ALPN).await
+    }
 }
 
 const CONNECT_WAIT: Duration = Duration::from_secs(10);

@@ -741,8 +741,12 @@ pub(super) async fn accept_loop(sh: Arc<Shared>, ep: Endpoint) {
         let ep = ep.clone();
         tokio::spawn(async move {
             let from = sh.incoming_from(&incoming.remote_addr());
+            let mut protocols = net::node_protocols();
+            if sh.application.get().is_some() {
+                protocols.push(super::APPLICATION_ALPN.to_vec());
+            }
             let server_cfg = ep
-                .create_server_config_builder(net::node_protocols())
+                .create_server_config_builder(protocols)
                 .set_transport_config(net::meet_transport_config())
                 .build();
             let accepting = match incoming.accept_with(Arc::new(server_cfg)) {
@@ -753,7 +757,11 @@ pub(super) async fn accept_loop(sh: Arc<Shared>, ep: Endpoint) {
                 Ok(c) => c,
                 Err(e) => return log!("incoming connection from {from} failed: {e:#}"),
             };
-            if conn.alpn() == meet::ALPN {
+            if conn.alpn() == super::APPLICATION_ALPN {
+                if let Some(handler) = sh.application.get() {
+                    handler(conn);
+                }
+            } else if conn.alpn() == meet::ALPN {
                 serve_meet(sh, conn).await;
             } else if conn.alpn() == proto::ALPN {
                 #[cfg(feature = "desktop")]

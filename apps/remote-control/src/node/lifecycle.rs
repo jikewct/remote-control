@@ -334,7 +334,7 @@ impl Node {
             vdisplay.clone(),
         );
         let lan_visibility = watch::channel(st.settings.lan_visible).0;
-        let sh = Arc::new(Shared { opts, secret, me, ep: std::sync::RwLock::new(ep.clone()), st: Mutex::new(st), repaint: Mutex::default(), rt: tokio::runtime::Handle::current(),
+        let sh = Arc::new(Shared { application: Default::default(), opts, secret, me, ep: std::sync::RwLock::new(ep.clone()), st: Mutex::new(st), repaint: Mutex::default(), rt: tokio::runtime::Handle::current(),
             generation: watch::channel(0).0,
             lan_visibility,
             #[cfg(feature = "desktop")]

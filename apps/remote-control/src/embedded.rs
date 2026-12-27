@@ -247,6 +247,17 @@ pub fn host_process<T: Send + 'static>(run: impl FnOnce() -> T + Send + 'static)
     }
 }
 
+#[cfg(feature = "desktop")]
+pub use egui;
+
+#[cfg(feature = "desktop")]
+pub type LobbyPanel = Arc<dyn Fn(&mut egui::Ui) + Send + Sync>;
+
+#[cfg(feature = "desktop")]
+pub(crate) fn draw_lobby_panel(ui: &mut egui::Ui) {
+    if let Some(panel) = LOBBY.get().and_then(|c| c.options.panel.as_ref()) { panel(ui); }
+}
+
 /// An application's lobby owns the main thread; its node belongs to the application.
 /// `connect` runs only after acquiring the lobby's single-instance lock.
 #[cfg(feature = "desktop")]
@@ -258,6 +269,7 @@ pub struct LobbyOptions {
     /// Nonblocking account-directory snapshot; HTTP and session access stay in the application.
     pub directory: Option<Arc<dyn Fn() -> LobbyDirectory + Send + Sync>>,
     pub refresh_directory: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub panel: Option<LobbyPanel>,
 }
 
 #[cfg(feature = "desktop")]
