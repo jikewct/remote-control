@@ -304,7 +304,14 @@ impl Hosting {
     }
 }
 
+/// Optional embedding policy. Its decision replaces saved grants and manual consent.
+/// Called under the node lock. Must not block or re-enter the node.
+pub type AccessPolicy = Arc<dyn Fn(&EndpointId, PeerAccess) -> bool + Send + Sync>;
+#[derive(Clone, Copy)]
+pub enum PeerAccess { DesktopView, Desktop, Shell, Command, FileRead, FileWrite, Admin }
+
 struct St {
+    access_policy: Option<AccessPolicy>,
     settings: Settings,
     store: Store,
     peers: BTreeMap<EndpointId, Peer>,

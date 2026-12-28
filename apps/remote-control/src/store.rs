@@ -1128,6 +1128,7 @@ mod tests {
         assert_eq!(Settings::load(&p), Settings { name: "客厅".into(), ..Settings::default() });
         let s = Settings {
             name: "客厅".into(),
+            transient: None,
             relays: vec![
                 vec!["https://203.0.113.7:7843".parse().unwrap(), "https://[2001:db8::7]:7843".parse().unwrap()],
                 vec!["https://203.0.113.8:7843".parse().unwrap()],

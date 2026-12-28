@@ -193,6 +193,10 @@ impl Node {
     }
 
     pub async fn start_with_relay(opts: Options, relay: Option<RelayOptions>) -> Result<Node> {
+        Self::start_with_policy(opts, relay, None).await
+    }
+
+    pub async fn start_with_policy(opts: Options, relay: Option<RelayOptions>, access_policy: Option<AccessPolicy>) -> Result<Node> {
         let secret = net::load_key(&opts.key)?;
         let wait = if opts.service { Duration::from_secs(10) } else { Duration::ZERO };
         let key = opts.key.clone();
@@ -239,6 +243,7 @@ impl Node {
         let detoured = net::ipv6_detour_async().await.is_some();
         net::set_primary(rc_node::peer_book::primary_of(&settings.relays, settings.primary).cloned().unwrap_or_default());
         let relays = relays_of(&settings, &BTreeMap::new());
+        // 创建节点的 QUIC 端点。共享状态就绪后由 serve_endpoint 启动接收循环。
         let ep = net::node_endpoint(secret.clone(), &relays).await?;
         let me = ep.id();
         log!("node: device id {me}{}", if opts.service { " (service)" } else { "" });
@@ -292,6 +297,7 @@ impl Node {
         #[cfg(not(all(windows, feature = "desktop")))]
         let suggest = None;
         let st = St {
+            access_policy,
             settings,
             store,
             peers,
@@ -668,10 +674,15 @@ async fn network_loop(sh: Arc<Shared>, ep: Endpoint) {
 /// What runs on each endpoint until it closes: taking connections,
 /// following its addresses, answering LAN discovery with its port.
 fn serve_endpoint(sh: &Arc<Shared>, ep: &Endpoint) {
+    // 跨设备连接入口。node/peer.rs 的 accept_loop 从 ep.accept() 接收连接，握手后按 ALPN 分派。
+    // 此处只管理当前网络端点的任务，端点重建时会再次调用。嵌入方的本地 IPC 独立启动。
     tokio::spawn(accept_loop(sh.clone(), ep.clone()));
+    // 网络变化回调。network_loop 订阅 ep.watch_addr()，地址或中继变化时调用 on_addr_change。
     tokio::spawn(network_loop(sh.clone(), ep.clone()));
     if sh.opts.lan {
         let s2 = sh.clone();
+        // 局域网 UDP 应答入口。rc-net 的 respond_until_closed → respond_on_socket 接收查询，
+        // 下面的回调决定是否返回名称。主动扫描由启动阶段单独派发的 discovery_loop 负责。
         discovery::respond(
             ep.clone(),
             Arc::new(move |asker| {

@@ -190,8 +190,9 @@ pub(super) async fn serve_desktop(sh: Arc<Shared>, conn: Connection) {
         }
     };
     let allow_preempt = manual_primary_request(&hello.0);
+    let access = if hello.0.vdisplay.read_only { Access::DesktopView } else { Access::Desktop };
     let (name, auto_accept, token, new_slot) = match admit_inner(
-        &sh, device, &conn, &mut send, &Msg::Waiting.encode(), Access::Desktop, allow_preempt, false,
+        &sh, device, &conn, &mut send, &Msg::Waiting.encode(), access, allow_preempt, false,
     ).await {
         Ok(Some(a)) => a,
         Ok(None) => return,
@@ -347,6 +348,7 @@ pub(super) fn transport_lost(reason: Option<&iroh::endpoint::ConnectionError>) -
 }
 
 /// Local loopback proxy loop for pooled CLI `exec`/`cp` streams.
+// 本机 TCP 数据入口。每次 accept 后派发 handle_term_proxy_conn，监听循环继续接收下一条连接。
 pub(super) async fn term_proxy_loop(sh: Arc<Shared>, listener: tokio::net::TcpListener, token: [u8; 32]) {
     loop {
         if sh.is_stopped() {
@@ -451,6 +453,13 @@ enum FileAccess {
 }
 
 fn outbound_file_access(sh: &Shared, st: &St, peer: EndpointId) -> Result<FileAccess, u32> {
+    if st.access_policy.is_some() {
+        if peer == sh.me || sh.is_stopped() || st.store.is_forgotten(&peer) {
+            return Err(net::CLOSE_NOT_MET);
+        }
+        st.controller_access(&peer, PeerAccess::FileRead)?;
+        return Ok(FileAccess::Own);
+    }
     let grant = outbound_grant(sh.me, sh.is_stopped(), &st.store, peer, sh.knows(st, &peer))?;
     Ok(if st.account_peers.contains(&peer) { FileAccess::Own } else { grant })
 }
@@ -487,7 +496,7 @@ async fn file_access(sh: &Shared, peer: EndpointId) -> Result<(FileAccess, std::
     let unlocked = {
         let allow_locked = {
             let st = sh.st.lock().unwrap();
-            st.settings.lock_control && st.trusted_controller(&peer)
+            st.settings.lock_control && st.controller_access(&peer, PeerAccess::FileWrite) == Ok(true)
         };
         // Skipping the probe must not count as unlocked if the grant changes.
         !allow_locked && file_desktop_unlocked().await
@@ -502,7 +511,7 @@ fn file_grant(sh: &Shared, st: &St, peer: EndpointId) -> Result<FileAccess, u32>
     if peer == sh.me || sh.is_stopped() || st.store.is_forgotten(&peer) {
         return Err(net::CLOSE_NOT_MET);
     }
-    if st.settings.lock_control && st.trusted_controller(&peer) {
+    if st.controller_access(&peer, PeerAccess::FileWrite)? && st.settings.lock_control {
         Ok(FileAccess::Own)
     } else {
         Err(net::CLOSE_LOCKED)
@@ -515,7 +524,7 @@ fn file_grant(sh: &Shared, st: &St, peer: EndpointId, #[cfg(linux_desktop)] unlo
         return Err(net::CLOSE_NOT_MET);
     }
     let saved = st.store.get(&peer);
-    let own = st.trusted_controller(&peer);
+    let own = st.controller_access(&peer, PeerAccess::FileWrite)?;
     #[cfg(windows)]
     let unlocked = desktop::session_locked(sh.opts.service) == Some(false) && desktop::user_desktop_shown();
     #[cfg(target_os = "macos")]
@@ -1087,6 +1096,8 @@ pub(super) async fn open_pooled_term_stream(
     Ok((conn, send, recv))
 }
 
+// 每条连接先校验代理令牌，再读取目标端点和 OPEN 帧。open_pooled_term_stream 为本次操作
+// 取得独立的 QUIC 双向流，随后在本机 TCP 和远端流之间双向转发 term 帧。
 async fn handle_term_proxy_conn(sh: Arc<Shared>, stream: tokio::net::TcpStream, expected_token: [u8; 32]) -> Result<()> {
     use tokio::io::AsyncReadExt;
     let _ = stream.set_nodelay(true);
@@ -1370,19 +1381,50 @@ pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
 pub(super) enum Access {
     #[cfg(feature = "desktop")]
     Desktop,
+    #[cfg(feature = "desktop")]
+    DesktopView,
     Shell,
     Command,
+    Put,
+    Get,
+    Gui,
     AdminWrite,
 }
 
 impl Access {
     fn terminal(what: term::What) -> Self {
-        if what == term::What::Shell { Self::Shell } else { Self::Command }
+        match what {
+            term::What::Shell => Self::Shell,
+            term::What::Exec => Self::Command,
+            term::What::Put => Self::Put,
+            term::What::Get => Self::Get,
+            term::What::Gui => Self::Gui,
+        }
+    }
+
+    fn action(self) -> PeerAccess {
+        match self {
+            #[cfg(feature = "desktop")]
+            Self::DesktopView => PeerAccess::DesktopView,
+            #[cfg(feature = "desktop")]
+            Self::Desktop => PeerAccess::Desktop,
+            Self::Shell => PeerAccess::Shell,
+            Self::Command => PeerAccess::Command,
+            Self::Put => PeerAccess::FileWrite,
+            Self::Get => PeerAccess::FileRead,
+            Self::Gui => PeerAccess::Desktop,
+            Self::AdminWrite => PeerAccess::Admin,
+        }
+    }
+
+    fn is_terminal(self) -> bool {
+        matches!(self, Self::Shell | Self::Command | Self::Put | Self::Get | Self::Gui)
     }
 }
 
-pub(super) fn auto_accept_access(st: &St, device: &EndpointId, _access: Access) -> bool {
-    st.trusted_controller(device)
+#[cfg(any(test, all(target_os = "macos", feature = "desktop")))]
+pub(super) fn auto_accept_access(st: &St, device: &EndpointId, access: Access) -> bool {
+    st.controller_access(device, access.action()) == Ok(true)
 }
 
 #[cfg(win_mac_desktop)]
@@ -1400,7 +1442,7 @@ pub(super) async fn unlock_check(_sh: &Shared, _access: Access) -> impl Fn() -> 
     { desktop_unlocked }
     #[cfg(linux_desktop)]
     {
-        let needed = _access != Access::Desktop && !_sh.st.lock().unwrap().settings.lock_control;
+        let needed = !matches!(_access, Access::Desktop | Access::DesktopView) && !_sh.st.lock().unwrap().settings.lock_control;
         let unlocked = needed && crate::wayland::unlocked().await.unwrap_or(false);
         move || unlocked
     }
@@ -1423,19 +1465,27 @@ async fn send_admin_denied(send: &mut iroh::endpoint::SendStream) {
 pub(super) fn check_access(
     st: &St, device: &EndpointId, access: Access, unlocked: impl FnOnce() -> bool,
 ) -> Result<(), u32> {
+    checked_auto_accept(st, device, access, unlocked).map(|_| ())
+}
+
+// Return the decision used by admission so it never consults a second policy.
+fn checked_auto_accept(
+    st: &St, device: &EndpointId, access: Access, unlocked: impl FnOnce() -> bool,
+) -> Result<bool, u32> {
+    let trusted = st.controller_access(device, access.action())?;
     match access {
         Access::AdminWrite => {
-            if !st.trusted_controller(device) {
+            if !trusted {
                 st.store.get(device).ok_or(net::CLOSE_NOT_MET)?;
                 return Err(net::CLOSE_LOCKED);
             }
         }
-        Access::Shell | Access::Command => {
-            if !st.trusted_controller(device) {
+        Access::Shell | Access::Command | Access::Put | Access::Get | Access::Gui => {
+            if !trusted {
                 #[cfg(win_mac_desktop)]
                 {
                     if !unlocked() { return Err(net::CLOSE_LOCKED); }
-                    return Ok(());
+                    return Ok(false);
                 }
                 #[cfg(not(win_mac_desktop))]
                 {
@@ -1445,13 +1495,13 @@ pub(super) fn check_access(
             }
         }
         #[cfg(linux_desktop)]
-        Access::Desktop => return (st.account_peers.contains(device) || st.store.get(device).is_some())
-            .then_some(()).ok_or(net::CLOSE_NOT_MET),
+        Access::Desktop | Access::DesktopView => return (trusted || st.store.get(device).is_some())
+            .then_some(trusted).ok_or(net::CLOSE_NOT_MET),
         #[cfg(win_mac_desktop)]
-        Access::Desktop => {}
+        Access::Desktop | Access::DesktopView => {}
     }
     if !st.settings.lock_control && !unlocked() { return Err(net::CLOSE_LOCKED); }
-    Ok(())
+    Ok(trusted)
 }
 
 #[cfg(win_mac_desktop)]
@@ -1468,7 +1518,7 @@ fn should_probe_mac_screensaver(
     locked: bool,
     can_post: bool,
 ) -> bool {
-    matches!(access, Access::Desktop)
+    matches!(access, Access::Desktop | Access::DesktopView)
         && auto_accept
         && !lock_control
         && wake_on_connect
@@ -1569,12 +1619,11 @@ async fn admit_inner(
         if !desktop_shown() && st.hosting.as_ref().is_some_and(|h| h.term_granted && h.uses == 0) {
             st.hosting = None;
         }
-        check_access(&st, &device, access, desktop_shown)?;
+        let auto_accept = checked_auto_accept(&st, &device, access, desktop_shown)?;
         #[cfg(win_mac_desktop)]
         check_update_handoff(&sh.pending_update)?;
         let name = sh.shown_name(&st, &device);
         let listed = st.store.get(&device).cloned();
-        let auto_accept = auto_accept_access(&st, &device, access);
         hosting_over(&mut st);
         let mut evicted = None;
         let mut yielded_from = None;
@@ -1619,7 +1668,7 @@ async fn admit_inner(
         {
             let _ = (conn, send, waiting, elevated);
             #[cfg(linux_desktop)]
-            if access == Access::Desktop && listed.is_some() {
+            if matches!(access, Access::Desktop | Access::DesktopView) && listed.is_some() {
                 let token = start_hosting(sh, &mut st, device, &name, access);
                 return Ok(Some((name, auto_accept, token, new_slot)));
             }
@@ -1630,7 +1679,7 @@ async fn admit_inner(
             if !desktop_shown() {
                 return Err(net::CLOSE_LOCKED);
             }
-            let is_term = matches!(access, Access::Shell | Access::Command);
+            let is_term = access.is_terminal();
             if is_term && st.hosting.as_ref().is_some_and(|h| h.id == device && h.term_granted) {
                 if elevated {
                     break 'locked Admitted::AdminDenied;
@@ -1691,7 +1740,7 @@ async fn admit_inner(
         Admitted::Auto { shown, token, new_slot, yielded_from, evicted } => {
             if let Some(old_id) = yielded_from {
                 #[cfg(win_mac_desktop)]
-                if access == Access::Desktop {
+                if matches!(access, Access::Desktop | Access::DesktopView) {
                     let (s, to) = (sh.clone(), shown.clone());
                     privacy_blocking(sh, &token, move || {
                         s.privacy.transfer_owner(&old_id.to_string(), &device.to_string(), &to);
@@ -1792,7 +1841,7 @@ async fn admit_inner(
         if let Some(h) = st.hosting.as_mut() {
             if auto_accept {
                 h.term_granted = false;
-            } else if matches!(access, Access::Shell | Access::Command) {
+            } else if access.is_terminal() {
                 h.term_granted = true;
             }
         }
@@ -1854,7 +1903,7 @@ fn hosting_bar(_sh: &Arc<Shared>, id: EndpointId, name: &str, cut: &HostingToken
 }
 
 fn start_hosting(_sh: &Arc<Shared>, st: &mut St, id: EndpointId, name: &str, access: Access) -> HostingToken {
-    if matches!(access, Access::Command | Access::Shell) { st.active_terms += 1; }
+    if access.is_terminal() { st.active_terms += 1; }
     if let Some(h) = st.hosting.as_mut().filter(|h| h.id == id) {
         h.uses += 1;
         h.idle_since = None;

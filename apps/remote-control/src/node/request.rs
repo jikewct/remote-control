@@ -942,6 +942,8 @@ impl Node {
         }
     }
 
+    // 本地 term-proxy 控制请求按需启动数据监听器。首次请求绑定回环端口并生成独立令牌，
+    // 后续请求复用地址和令牌。数据连接由 node/hosting.rs 的 term_proxy_loop 接收。
     fn ensure_term_proxy(&self) -> Result<String> {
         let mut guard = self.sh.term_proxy.lock().unwrap();
         if let Some((addr, token)) = *guard {
@@ -1291,7 +1293,7 @@ impl Shared {
     pub(super) async fn handle_admin(self: &Arc<Self>, from: EndpointId, kind: u8, payload: String) -> Msg {
         let authorized = {
             let st = self.st.lock().unwrap();
-            st.trusted_controller(&from)
+            st.controller_access(&from, PeerAccess::Admin) == Ok(true)
         };
         if !authorized {
             return Msg::AdminResp {

@@ -41,6 +41,14 @@ impl super::Node {
 }
 
 impl St {
+    // Only the native policy may return Ok(false) and proceed to manual consent.
+    pub(super) fn controller_access(&self, id: &EndpointId, access: PeerAccess) -> Result<bool, u32> {
+        match &self.access_policy {
+            Some(check) => check(id, access).then_some(true).ok_or(net::CLOSE_DENIED),
+            None => Ok(self.trusted_controller(id)),
+        }
+    }
+
     pub(super) fn trusted_controller(&self, id: &EndpointId) -> bool {
         self.account_peers.contains(id) || self.store.get(id).is_some_and(|d| d.auto_accept)
     }
@@ -51,7 +59,8 @@ impl Node {
         self.sh.st.lock().unwrap().account_peers.contains(id)
     }
 
-    /// Account membership grants access for the current directory snapshot.
+    /// Discovery and session teardown for embedded policies. With the native
+    /// policy, membership also grants access for the current directory snapshot.
     /// It stays in memory and never writes a permanent Store grant.
     pub fn set_account_peers(&self, peers: &[EndpointId]) {
         let mut st = self.sh.st.lock().unwrap();
@@ -60,7 +69,12 @@ impl Node {
         if st.account_peers == peers { return; }
         let removed: Vec<_> = st.account_peers.difference(&peers).copied().collect();
         st.account_peers = peers;
+        let mut revoked = None;
         for id in removed {
+            if st.access_policy.is_some() {
+                self.sh.files.disconnect(Some(id));
+                if st.hosting.as_ref().is_some_and(|h| h.id == id) { revoked = Some(id); }
+            }
             if !self.sh.wanted(&st, &id) && let Some(peer) = st.peers.get_mut(&id) {
                 if let Some(conn) = peer.conn.take() { conn.close(0u32.into(), b"account membership ended"); }
                 peer.status = Status::Offline;
@@ -71,7 +85,8 @@ impl Node {
         let added: Vec<_> = st.account_peers.iter().copied().collect();
         for id in added { self.sh.ensure(&mut st, id); }
         self.sh.guests_wake.notify_one();
-        drop(st);
+        if let Some(id) = revoked { self.sh.disconnect_hosted_device(st, id); }
+        else { drop(st); }
         self.sh.changed();
     }
 

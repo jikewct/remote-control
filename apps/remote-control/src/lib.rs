@@ -19,7 +19,7 @@ mod ident;
 mod meet;
 mod net;
 mod node;
-pub use node::{Node, Options as NodeOptions, RelayEvent, RelayOptions};
+pub use node::{AccessPolicy, PeerAccess, Node, Options as NodeOptions, RelayEvent, RelayOptions};
 #[cfg(feature = "embedded")]
 pub mod embedded;
 #[cfg_attr(unix, path = "unix/pipe.rs")]

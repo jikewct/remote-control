@@ -1992,3 +1992,41 @@ async fn account_membership_auto_accepts_all_access_and_is_ephemeral() {
     node.stop().await;
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn embedding_policy_replaces_grants_without_bypassing_lock_checks() {
+    use super::hosting::{Access, auto_accept_access, check_access};
+    let dir = temp_dir("embedding-policy");
+    std::fs::write(dir.join("settings.txt"), "public_relays=0\nlan_visible=0\n").unwrap();
+    let mut opts = test_options();
+    opts.key = dir.join("device.key");
+    opts.lan = false;
+    let allowed = id(91);
+    let denied = id(92);
+    let policy: AccessPolicy = Arc::new(move |peer, action| {
+        *peer == allowed && matches!(action, PeerAccess::Command | PeerAccess::FileRead)
+    });
+    let node = Node::start_with_policy(opts, None, Some(policy)).await.unwrap();
+    node.set_account_peers(&[denied]);
+    {
+        let mut st = node.sh.st.lock().unwrap();
+        st.store.add(denied).auto_accept = true;
+        st.settings.lock_control = false;
+        assert!(!st.trusted_controller(&allowed));
+        assert!(auto_accept_access(&st, &allowed, Access::Command));
+        assert_eq!(check_access(&st, &allowed, Access::Command, || true), Ok(()));
+        assert_eq!(check_access(&st, &allowed, Access::Command, || false), Err(net::CLOSE_LOCKED));
+        assert_eq!(check_access(&st, &allowed, Access::Get, || true), Ok(()));
+        assert_eq!(check_access(&st, &allowed, Access::Put, || true), Err(net::CLOSE_DENIED));
+        assert!(!auto_accept_access(&st, &denied, Access::Command));
+        for access in [Access::Command, Access::Shell, Access::Gui, Access::AdminWrite, Access::Get, Access::Put] {
+            assert_eq!(check_access(&st, &denied, access, || true), Err(net::CLOSE_DENIED));
+        }
+        #[cfg(feature = "desktop")]
+        for access in [Access::Desktop, Access::DesktopView] {
+            assert_eq!(check_access(&st, &denied, access, || true), Err(net::CLOSE_DENIED));
+        }
+    }
+    node.stop().await;
+    let _ = std::fs::remove_dir_all(dir);
+}

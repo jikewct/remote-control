@@ -757,6 +757,8 @@ pub(super) async fn accept_loop(sh: Arc<Shared>, ep: Endpoint) {
                 Ok(c) => c,
                 Err(e) => return log!("incoming connection from {from} failed: {e:#}"),
             };
+            // 每个远端连接在握手后选择一个处理函数。应用协议回调由 Node::set_application_handler 注册，
+            // 节点协调、桌面、终端和文件协议分别进入下面的 serve_* 分支，共用同一个网络端点。
             if conn.alpn() == super::APPLICATION_ALPN {
                 if let Some(handler) = sh.application.get() {
                     handler(conn);
