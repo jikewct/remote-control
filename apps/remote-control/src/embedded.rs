@@ -8,7 +8,8 @@ use std::{
 };
 
 pub use crate::term::{CpCliOpts, ExecCliOpts, ExecResult, GuiReq, ShellKind};
-pub use iroh::EndpointId;
+pub use iroh::{EndpointId, RelayUrl};
+pub use crate::{RelayEvent, RelayOptions};
 
 pub type NodeRequest = Arc<dyn Fn(&str) -> Result<String> + Send + Sync>;
 

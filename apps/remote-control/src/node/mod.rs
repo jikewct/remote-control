@@ -85,6 +85,44 @@ pub use request::{PIPE, call_here, call_here_with_wait};
 #[cfg(win_mac_desktop)]
 pub use request::serve_pipe;
 
+/// An embedding application's per-run relay policy. Never writes the selected URL to disk.
+pub struct RelayOptions {
+    settings: Settings,
+    saved: bool,
+    pub public_configured: bool,
+    pub primary_configured: bool,
+    notify: fn(RelayEvent<'_>),
+}
+
+impl RelayOptions {
+    /// Resolve once without registering TLS pins or creating a device identity.
+    pub fn load(key: &Path, url: RelayUrl, override_saved: bool, notify: fn(RelayEvent<'_>)) -> Result<Self> {
+        let mut public_configured = false;
+        let mut primary_configured = false;
+        let mut settings = Settings::read_for_host(&store::settings_path(key), |key| {
+            public_configured |= key == "public_relays";
+            primary_configured |= key == "relay_primary";
+        })?;
+        let saved = !override_saved && !settings.relays.is_empty();
+        if !saved {
+            settings.use_transient_relay(url);
+        }
+        Ok(Self { settings, saved, public_configured, primary_configured: saved && primary_configured, notify })
+    }
+
+    pub fn groups(&self) -> &[Vec<RelayUrl>] { &self.settings.relays }
+    pub fn saved(&self) -> bool { self.saved }
+    pub fn public(&self) -> bool { self.settings.public_relays }
+    pub fn primary(&self) -> bool { self.settings.primary }
+}
+
+pub enum RelayEvent<'a> {
+    Configured { urls: &'a [Vec<RelayUrl>], saved: bool, public: bool },
+    Home(Vec<RelayUrl>),
+    GuestSync(&'a RelayUrl, bool, Option<&'static str>),
+    Fallback(bool),
+}
+
 pub struct Options {
     pub key: PathBuf,
     /// In the service's helper: the lobby window is another process that
@@ -329,6 +367,7 @@ impl Drop for TermLease {
 }
 
 struct Shared {
+    relay_event: fn(RelayEvent<'_>),
     application: std::sync::OnceLock<ApplicationHandler>,
     opts: Options,
     #[cfg(feature = "desktop")]

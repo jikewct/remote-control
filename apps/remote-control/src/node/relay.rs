@@ -411,8 +411,18 @@ pub(super) async fn guests_loop(sh: Arc<Shared>) {
             if asked || g.due(&guests, refresh) {
                 let r = sh.send_guests(relay, &guests).await;
                 let dropped = r.as_ref().ok().cloned().unwrap_or_default();
+                let reason = r.as_ref().err().map(|e| match e.downcast_ref::<Refusal>() {
+                    Some(Refusal::NotOwner) => "not_owner",
+                    Some(Refusal::Clock) => "clock",
+                    Some(_) => "refused",
+                    None => "request_failed",
+                });
                 let ok = g.note(r.map(|_| ()).map_err(relay_error), relay, "guest list", &guests);
-                if sh.st.lock().unwrap().relay_ok.insert(relay[0].to_string(), ok) != Some(false) && !ok {
+                let previous = sh.st.lock().unwrap().relay_ok.insert(relay[0].to_string(), ok);
+                if previous != Some(ok) {
+                    (sh.relay_event)(RelayEvent::GuestSync(&relay[0], ok, reason));
+                }
+                if previous != Some(false) && !ok {
                     sh.fallback_wake.notify_one();
                 }
                 if !dropped.is_empty() {
@@ -709,7 +719,14 @@ pub(super) async fn fallback_loop(sh: Arc<Shared>) {
                 log!("relay {key}: switching endpoint address {cur} -> {winner}");
                 st.relay_active.insert(key, winner);
             }
-            let fallback = if any_up || !st.settings.public_relays {
+            // A transient relay may answer probes but reject an unenrolled identity.
+            let sync_failed = st.settings.transient.is_some()
+                && groups.iter().all(|g| st.relay_ok.get(g[0].as_str()) == Some(&false));
+            let fallback = if !st.settings.public_relays {
+                false
+            } else if sync_failed {
+                true
+            } else if any_up {
                 down_since = None;
                 false
             } else {
@@ -717,6 +734,7 @@ pub(super) async fn fallback_loop(sh: Arc<Shared>) {
             };
             if st.fallback != fallback {
                 log!("public relay fallback: {fallback}");
+                (sh.relay_event)(RelayEvent::Fallback(fallback));
                 st.fallback = fallback;
                 changed = true;
             }

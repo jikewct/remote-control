@@ -473,6 +473,11 @@ impl Node {
     fn put_relay(&self, relay: Vec<RelayUrl>, primary: bool) {
         let mut st = self.sh.st.lock().unwrap();
         let before = relays_of(&st.settings, &st.relay_active);
+        // An explicit claim or primary selection edits the saved list.
+        if let Some((saved, primary)) = st.settings.transient.take() {
+            st.settings.relays = saved;
+            st.settings.primary = primary;
+        }
         let at = st.settings.relays.iter().position(|g| *g == relay || g.iter().any(|u| relay.contains(u) || same_relay(u, &relay)));
         st.settings.relays.retain(|g| *g != relay && !g.iter().any(|u| relay.contains(u) || same_relay(u, &relay)));
         if primary {

@@ -189,11 +189,23 @@ fn parse_handoff(text: &str, now_unix: u64) -> Option<HandoffData> {
 impl Node {
     /// Goes online with the device key at `opts.key`.
     pub async fn start(opts: Options) -> Result<Node> {
+        Self::start_with_relay(opts, None).await
+    }
+
+    pub async fn start_with_relay(opts: Options, relay: Option<RelayOptions>) -> Result<Node> {
         let secret = net::load_key(&opts.key)?;
         let wait = if opts.service { Duration::from_secs(10) } else { Duration::ZERO };
         let key = opts.key.clone();
         let lock = tokio::task::spawn_blocking(move || net::IdLock::acquire(&key, wait)).await??;
-        let settings = Settings::load(&store::settings_path(&opts.key));
+        let mut relay_event: fn(RelayEvent<'_>) = |_| {};
+        let settings = if let Some(relay) = relay {
+            relay_event = relay.notify;
+            rc_relay::tls::learn_all(relay.groups().iter().flatten());
+            relay_event(RelayEvent::Configured { urls: relay.groups(), saved: relay.saved(), public: relay.public() });
+            relay.settings
+        } else {
+            Settings::load(&store::settings_path(&opts.key))
+        };
         crate::i18n::set_pref(settings.language);
         #[cfg(win_mac_desktop)]
         crate::theme::set_pref(settings.theme);
@@ -334,7 +346,7 @@ impl Node {
             vdisplay.clone(),
         );
         let lan_visibility = watch::channel(st.settings.lan_visible).0;
-        let sh = Arc::new(Shared { application: Default::default(), opts, secret, me, ep: std::sync::RwLock::new(ep.clone()), st: Mutex::new(st), repaint: Mutex::default(), rt: tokio::runtime::Handle::current(),
+        let sh = Arc::new(Shared { relay_event, application: Default::default(), opts, secret, me, ep: std::sync::RwLock::new(ep.clone()), st: Mutex::new(st), repaint: Mutex::default(), rt: tokio::runtime::Handle::current(),
             generation: watch::channel(0).0,
             lan_visibility,
             #[cfg(feature = "desktop")]
@@ -621,6 +633,9 @@ pub(super) fn on_addr_change(sh: &Shared, ips_changed: bool) {
 async fn network_loop(sh: Arc<Shared>, ep: Endpoint) {
     let mut w = ep.watch_addr();
     let mut last = w.get();
+    if last.relay_urls().next().is_some() {
+        (sh.relay_event)(RelayEvent::Home(last.relay_urls().cloned().collect()));
+    }
     loop {
         tokio::select! {
             r = w.updated() => if r.is_err() { return },
@@ -642,6 +657,7 @@ async fn network_loop(sh: Arc<Shared>, ep: Endpoint) {
             log!("addresses now: {}", ips(&now).iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", "));
         }
         if relays(&now) != relays(&last) {
+            (sh.relay_event)(RelayEvent::Home(relays(&now).into_iter().collect()));
             log!("home relay now: {}", relays(&now).iter().map(|u| u.to_string()).collect::<Vec<_>>().join(", "));
         }
         last = now;

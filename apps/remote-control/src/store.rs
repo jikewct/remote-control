@@ -436,6 +436,8 @@ pub struct Settings {
     /// This computer's own (self-hosted) relays, each with its addresses
     /// (an IPv4 and an IPv6 one, or a name).
     pub relays: Vec<Vec<RelayUrl>>,
+    // Preserve saved relay groups when the embedded host overrides them for one run.
+    pub(crate) transient: Option<(Vec<Vec<RelayUrl>>, bool)>,
     /// The first of `relays` is the primary one: it carries the data whenever
     /// a relay does, while it works. Off: every connection takes the best relay.
     pub primary: bool,
@@ -481,6 +483,7 @@ impl Default for Settings {
         Settings {
             name: String::new(),
             relays: Vec::new(),
+            transient: None,
             primary: false,
             public_relays: true,
             lan_visible: true,
@@ -505,6 +508,12 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub(crate) fn use_transient_relay(&mut self, url: RelayUrl) {
+        let saved = std::mem::replace(&mut self.relays, vec![vec![url]]);
+        self.transient = Some((saved, self.primary));
+        self.primary = false;
+    }
+
     pub fn load(path: &Path) -> Settings {
         Self::try_load(path).ok().flatten().unwrap_or_default()
     }
@@ -512,16 +521,20 @@ impl Settings {
     /// Read a viewer profile without teaching its relay pins to the node.
     #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     pub fn load_read_only(path: &Path) -> Result<Self> {
-        Ok(Self::read_profile(path, parse_relay_urls)?.unwrap_or_default())
+        Ok(Self::read_profile(path, parse_relay_urls, |_| {})?.unwrap_or_default())
     }
 
     /// A missing profile may be created. A read failure must never turn into
     /// a defaults-only overwrite during an update.
     pub(crate) fn try_load(path: &Path) -> Result<Option<Self>> {
-        Self::read_profile(path, relay_urls)
+        Self::read_profile(path, relay_urls, |_| {})
     }
 
-    fn read_profile(path: &Path, urls_from: fn(&str) -> Vec<RelayUrl>) -> Result<Option<Self>> {
+    pub(crate) fn read_for_host(path: &Path, observe: impl FnMut(&str)) -> Result<Self> {
+        Ok(Self::read_profile(path, parse_relay_urls, observe)?.unwrap_or_default())
+    }
+
+    fn read_profile(path: &Path, urls_from: fn(&str) -> Vec<RelayUrl>, mut observe: impl FnMut(&str)) -> Result<Option<Self>> {
         let mut s = Settings::default();
         // A relay another computer gave this one (older versions): not this
         // computer's own, so it goes; paste the relay's code to use it.
@@ -535,6 +548,7 @@ impl Settings {
                 Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
             };
             for line in text.lines() {
+                if let Some((key, _)) = line.split_once('=') { observe(key); }
                 match line.split_once('=') {
                     Some(("name", v)) => s.name = clean(v),
                     Some(("relay", v)) => {
@@ -603,10 +617,14 @@ impl Settings {
 
     pub fn save(&self, path: &Path) -> Result<()> {
         let mut text = format!("name={}\n", clean(&self.name));
-        for r in &self.relays {
+        let (persisted, primary) = match &self.transient {
+            Some((saved, primary)) => (saved, *primary),
+            None => (&self.relays, self.primary),
+        };
+        for r in persisted {
             text += &format!("relay={}\n", url_list(r));
         }
-        text += &format!("relay_primary={}\n", self.primary as u8);
+        text += &format!("relay_primary={}\n", primary as u8);
         text += &format!(
             "public_relays={}\nlan_visible={}\nboot_online={}\nlock_control={}\nstay_awake={}\nwake_display_on_connect={}\nlanguage={}\ntheme={}\ntheme_axis={}\nhost_only={}\nhide_trans_tip={}\nhide_service_tip={}\nfleet_mode={}\nai_admin={}\ncmd_as_ctrl={}\n",
             self.public_relays as u8,
