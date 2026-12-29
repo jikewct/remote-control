@@ -29,3 +29,4 @@ target/
 /tools/game_mouse_test.py
 /tools/test_game_locked.py
 /tools/test_game_windowed.py
+.DS_Store
