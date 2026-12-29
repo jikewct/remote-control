@@ -527,7 +527,14 @@ impl Capture {
             Source::Gdi(gdi) => grab_gdi(gdi, image, gpu),
             Source::Broker { rect, capture } => {
                 let start = Instant::now();
-                let (frame, setup) = crate::desktop_broker::frame(*rect, std::mem::take(&mut capture.buffer))?;
+                let (frame, setup) = match crate::desktop_broker::frame(*rect, std::mem::take(&mut capture.buffer)) {
+                    Ok(reply) => reply,
+                    Err(_) if crate::desktop_broker::switched_after_capture_error() => {
+                        log!("desktop changed during secure capture, reopening capture");
+                        return Ok(Grab::Lost);
+                    }
+                    Err(error) => return Err(error),
+                };
                 let received = Instant::now();
                 unsafe { gpu.ctx.UpdateSubresource(image, 0, None, frame.pixels().as_ptr().cast(), self.width * 4, 0); }
                 capture.buffer = frame.into_buffer();

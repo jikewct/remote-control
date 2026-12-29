@@ -211,6 +211,7 @@ impl ViewArgs {
             no_public: !plan.public,
             relay_only: false,
             name: Some(name),
+            desktop_resolution: None,
             mbps: None,
             fps: None,
             key,

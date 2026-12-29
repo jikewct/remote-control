@@ -61,21 +61,51 @@ fn session_id() -> Result<u32> {
     }
     Ok(session)
 }
-fn pipe_name(session: u32) -> String {
-    format!(r"\\.\pipe\AIDesk.Desktop.{session}.v2")
+fn pipe_name(session: u32, version: u16) -> String {
+    format!(r"\\.\pipe\AIDesk.Desktop.{session}.v{version}")
 }
 fn exchange(request: &Request) -> Result<serde_json::Value> {
-    let reply = crate::pipe::call_system(&pipe_name(session_id()?), &serde_json::to_string(request)?, WAIT)?;
+    exchange_on(&pipe_name(session_id()?, desktop_frame::VERSION), request)
+}
+fn exchange_on(pipe: &str, request: &Request) -> Result<serde_json::Value> {
+    let reply = crate::pipe::call_system(pipe, &serde_json::to_string(request)?, WAIT)?;
     let reply: Reply = serde_json::from_str(&reply)?;
     if let Some(error) = reply.error {
         bail!("desktop service: {error}");
     }
     reply.value.context("desktop service returned no value")
 }
+// 管道名标识协议版本。旧版仅做经过服务身份校验的 Ping，绝不向它发送输入或截图。
+fn detect_protocol(mut ping: impl FnMut(u16) -> bool) -> Option<u16> {
+    [desktop_frame::VERSION, 1].into_iter().find(|&version| ping(version))
+}
+
+fn helper_protocol(session: u32) -> Option<u16> {
+    detect_protocol(|version| {
+        exchange_on(&pipe_name(session, version), &Request::Ping)
+            .is_ok_and(|value| value.as_u64() == Some(1))
+    })
+}
+
+fn upgrade_hint(protocol: Option<u16>) -> Option<String> {
+    let version = protocol?;
+    let expected = desktop_frame::VERSION;
+    (version != expected).then(|| format!(
+        "Windows Helper 协议不兼容（当前 v{version}，需要 v{expected}），锁屏采集和特权输入不可用。请在 Windows 仓库根目录运行 npm run helper:install"
+    ))
+}
+
 pub fn enable_client() {
-    let poll = || {
-        let available = exchange(&Request::Ping).is_ok();
-        if CLIENT.swap(available, Ordering::AcqRel) != available {
+    let mut previous = None;
+    let mut poll = move || {
+        let protocol = session_id().ok().and_then(helper_protocol);
+        if protocol == previous { return; }
+        previous = protocol;
+        let available = protocol == Some(desktop_frame::VERSION);
+        CLIENT.store(available, Ordering::Release);
+        if let Some(hint) = upgrade_hint(protocol) {
+            crate::log!("{hint}");
+        } else {
             crate::log!("desktop service available={available}; Host keeps its user token");
         }
     };
@@ -111,6 +141,13 @@ pub(crate) fn switched() -> bool {
         Err(_) => true,
     }
 }
+/// 解锁可能发生在桌面轮询与截图之间。绕过缓存，只有确认切换后才重建采集。
+pub(crate) fn switched_after_capture_error() -> bool {
+    OBSERVED.with_borrow_mut(|cached| *cached = None);
+    let Ok(current) = observe() else { return false };
+    ATTACHED.with_borrow(|previous| previous.as_ref().is_some_and(|name| name != &current))
+}
+
 pub(crate) fn send(inputs: &[INPUT]) -> Result<u32> {
     ensure!(inputs.len() <= 128, "too many input events");
     let events = inputs
@@ -143,7 +180,7 @@ pub(crate) fn frame(rect: RECT, mut buffer: Vec<u8>) -> Result<(desktop_frame::F
     let (width, height) = checked_size(rect)?;
     buffer.resize(desktop_frame::reply_limit(width, height)?, 0);
     let (response, setup) = crate::pipe::call_system_bytes(
-        &pipe_name(session_id()?), &serde_json::to_string(&Request::Capture { rect })?,
+        &pipe_name(session_id()?, desktop_frame::VERSION), &serde_json::to_string(&Request::Capture { rect })?,
         WAIT, buffer,
     )?;
     Ok((desktop_frame::Frame::decode(response, width, height)?, setup))
@@ -164,7 +201,7 @@ pub fn run_helper() -> Result<()> {
     service::initialize_logs("helper")?;
     crate::setup_process();
     crate::desktop::enable();
-    crate::pipe::serve_bytes(&pipe_name(session_id()?), crate::pipe::Access::SessionUser, |wire| {
+    crate::pipe::serve_bytes(&pipe_name(session_id()?, desktop_frame::VERSION), crate::pipe::Access::SessionUser, |wire| {
         let request = serde_json::from_str::<Request>(wire).map_err(anyhow::Error::from);
         let capture = matches!(&request, Ok(Request::Capture { .. }));
         match request.and_then(handle_request) {
@@ -187,7 +224,7 @@ fn handle_request(request: Request) -> Result<Vec<u8>> {
             "mouse_events":MOUSE_EVENTS.load(Ordering::Relaxed),
             "key_events":KEY_EVENTS.load(Ordering::Relaxed),
             "captured_frames":CAPTURED_FRAMES.load(Ordering::Relaxed),
-            "frame_protocol":2, "frame_format":"bgra8",
+            "frame_protocol":desktop_frame::VERSION, "frame_format":"bgra8",
         })),
         Request::Desktop => {
             // Win11 LockApp 可能留在 Default；Host 仍必须选择特权采集路径。
@@ -306,9 +343,7 @@ fn capture_frame(rect: [i32; 4], width: u32, height: u32) -> Result<Vec<u8>> {
         ensure!(!bits.is_null(), "null capture pixels");
         // GDI 原始像素直接复制到二进制响应，不压缩、不交换 BGRA 通道。
         let pixels = std::slice::from_raw_parts(bits.cast::<u8>(), desktop_frame::pixel_bytes(width, height)?);
-        let mut frame = desktop_frame::encode_frame(width, height, pixels)?;
-        for pixel in frame[desktop_frame::HEADER_LEN..].chunks_exact_mut(4) { pixel[3] = 255; }
-        Ok(frame)
+        desktop_frame::encode_frame(width, height, pixels)
     }
 }
 
@@ -327,6 +362,16 @@ mod tests {
         if !crate::install::current_process_is_system() {
             assert!(run_helper().is_err());
         }
+    }
+    #[test]
+    fn protocol_probe_prefers_current_and_only_warns_for_confirmed_legacy() {
+        let current = desktop_frame::VERSION;
+        assert_eq!(detect_protocol(|v| { assert_eq!(v, current); true }), Some(current));
+        assert!(upgrade_hint(Some(current)).is_none());
+        let legacy = detect_protocol(|v| v == 1);
+        assert_eq!(legacy, Some(1));
+        assert!(upgrade_hint(legacy).unwrap().contains("npm run helper:install"));
+        assert!(upgrade_hint(detect_protocol(|_| false)).is_none());
     }
     #[test]
     fn bounds_and_wire_roundtrip() {

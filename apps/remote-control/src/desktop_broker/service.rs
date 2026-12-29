@@ -149,7 +149,7 @@ fn execute_install() -> Result<()> {
         Err(_) => manager.create_service(&info, ServiceAccess::START | ServiceAccess::QUERY_STATUS)?,
     };
     service.start::<&str>(&[])?;
-    println!("AIDesk Desktop Service installed. Restart the user Host to connect.");
+    println!("AIDesk Desktop Service installed. Running Hosts will reconnect automatically.");
     Ok(())
 }
 fn execute_start() -> Result<()> {
@@ -174,6 +174,9 @@ fn execute_uninstall() -> Result<()> {
 fn execute_status() -> Result<()> {
     match installed_service(ServiceAccess::QUERY_STATUS) {
         Ok(service) => {
+            let session = super::session_id()?;
+            let protocol = super::helper_protocol(session);
+            let hint = super::upgrade_hint(protocol);
             let desktop = super::exchange(&super::Request::Desktop);
             let cursor = super::exchange(&super::Request::Cursor).ok();
             let statistics = super::exchange(&super::Request::Statistics).ok();
@@ -181,9 +184,12 @@ fn execute_status() -> Result<()> {
                 "{}",
                 serde_json::json!({
                     "state":format!("{:?}",service.query_status()?.current_state),
-                    "session":super::session_id()?,
+                    "session":session,
+                    "helper_protocol":protocol,
+                    "required_protocol":super::desktop_frame::VERSION,
+                    "update_required":hint.is_some(),
                     "desktop":desktop.as_ref().ok(),
-                    "helper_error":desktop.as_ref().err().map(ToString::to_string),
+                    "helper_error":hint.or_else(|| desktop.as_ref().err().map(ToString::to_string)),
                     "cursor":cursor,
                     "statistics":statistics,
                     "caller_is_system":crate::install::current_process_is_system(),

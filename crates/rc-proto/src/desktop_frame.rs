@@ -6,7 +6,7 @@ pub const HEADER_LEN: usize = 24;
 pub const MAX_PIXELS: usize = 16_777_216;
 const MAX_ERROR_BYTES: usize = 4096;
 const MAGIC: &[u8; 4] = b"ADBG";
-const VERSION: u16 = 2;
+pub const VERSION: u16 = 2;
 
 pub fn pixel_bytes(width: u32, height: u32) -> Result<usize> {
     let pixels = u64::from(width) * u64::from(height);
@@ -34,6 +34,10 @@ pub fn encode_frame(width: u32, height: u32, pixels: &[u8]) -> Result<Vec<u8>> {
     ensure!(pixels.len() == pixel_bytes(width, height)?, "invalid desktop pixel length");
     let mut out = header(0, width, height, width * 4, pixels.len());
     out.extend_from_slice(pixels);
+    // GDI 的第四个字节未定义，v2 要求每个像素完全不透明。
+    for pixel in out[HEADER_LEN..].chunks_exact_mut(4) {
+        pixel[3] = 255;
+    }
     Ok(out)
 }
 
@@ -89,7 +93,7 @@ mod tests {
     #[test]
     fn binary_pixels_roundtrip_without_utf8_or_channel_conversion() {
         let pixels = [0, 255, 128, 255, 19, 0, 200, 255];
-        let wire = encode_frame(2, 1, &pixels).unwrap();
+        let wire = encode_frame(2, 1, &[0, 255, 128, 0, 19, 0, 200, 17]).unwrap();
         assert_eq!(&wire[..HEADER_LEN], &[65, 68, 66, 71, 2, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 8, 0, 0, 0, 8, 0, 0, 0]);
         let buffer_ptr = wire.as_ptr();
         let frame = Frame::decode(wire, 2, 1).unwrap();

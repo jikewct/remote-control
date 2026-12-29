@@ -33,6 +33,10 @@ opt-level = 3
 [profile.release.package.reed-solomon-simd]
 opt-level = 3
 
+# 调试版也优化安全桌面每帧数百万次的像素处理。
+[profile.dev.package.rc-proto]
+opt-level = 3
+
 # Reconstructing a missing shard in a large screen update otherwise blocks
 # debug viewers' receive loops for several frame intervals.
 [profile.dev.package.reed-solomon-simd]

@@ -1,5 +1,3 @@
-#[cfg(windows)]
-use std::io::IsTerminal as _;
 use std::{
     ffi::OsString,
     io::{self, Read as _, Write as _},
