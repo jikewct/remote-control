@@ -95,6 +95,7 @@ impl HostArgs {
     /// The node's options.
     pub fn node_options(&self, service: bool) -> crate::node::Options {
         crate::node::Options {
+            show_command_bar: true,
             key: self.key.clone().unwrap_or_else(net::default_key_path),
             service,
             allow: self.allow.clone(),

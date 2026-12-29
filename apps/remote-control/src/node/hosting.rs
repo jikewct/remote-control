@@ -947,7 +947,7 @@ pub(super) async fn serve_files(sh: Arc<Shared>, conn: Connection) {
         (st.settings.file_save_dir.clone(), tracked)
     };
     #[cfg(win_mac_desktop)]
-    let _bar = if grant != FileAccess::Own && desktop::user_desktop_shown() && !sh.privacy.is_active() && sh.st.lock().unwrap().hosting.is_none() {
+    let _bar = if sh.opts.show_command_bar && grant != FileAccess::Own && desktop::user_desktop_shown() && !sh.privacy.is_active() && sh.st.lock().unwrap().hosting.is_none() {
         let disconnect_sh = sh.clone();
         let node = Arc::downgrade(&sh);
         Some(ctlbar::show_with_receiving(
@@ -1414,6 +1414,16 @@ impl Access {
             Self::Get => PeerAccess::FileRead,
             Self::Gui => PeerAccess::Desktop,
             Self::AdminWrite => PeerAccess::Admin,
+        }
+    }
+
+    fn shows_control_bar(self, show_command_bar: bool) -> bool {
+        if show_command_bar { return true; }
+        match self {
+            Self::Shell => true,
+            #[cfg(feature = "desktop")]
+            Self::Desktop | Self::DesktopView => true,
+            _ => false,
         }
     }
 
@@ -1908,14 +1918,14 @@ fn start_hosting(_sh: &Arc<Shared>, st: &mut St, id: EndpointId, name: &str, acc
         h.uses += 1;
         h.idle_since = None;
         #[cfg(win_mac_desktop)]
-        if h._bar.is_none() { h._bar = Some(hosting_bar(_sh, id, name, &h.cut)); }
+        if h._bar.is_none() && access.shows_control_bar(_sh.opts.show_command_bar) { h._bar = Some(hosting_bar(_sh, id, name, &h.cut)); }
         return h.cut.clone();
     }
     let cut = Arc::new(std::sync::atomic::AtomicBool::new(false));
     st.hosting = Some(Hosting {
         id, name: name.to_string(), uses: 1, idle_since: None, term_granted: false, cut: cut.clone(),
         #[cfg(win_mac_desktop)]
-        _bar: Some(hosting_bar(_sh, id, name, &cut)),
+        _bar: access.shows_control_bar(_sh.opts.show_command_bar).then(|| hosting_bar(_sh, id, name, &cut)),
     });
     cut
 }
@@ -2130,4 +2140,20 @@ async fn primary_desktop_lock_serializes_takeover_and_times_out() {
         .expect("successor should enter promptly after release")
         .expect("channel should complete");
     assert!(entered.load(Ordering::SeqCst));
+}
+
+#[cfg(test)]
+#[test]
+fn embedded_command_bar_setting_preserves_interactive_indicators() {
+    for access in [Access::Command, Access::Put, Access::Get, Access::Gui, Access::AdminWrite] {
+        assert!(!access.shows_control_bar(false));
+        assert!(access.shows_control_bar(true));
+    }
+    for access in [Access::Shell] {
+        assert!(access.shows_control_bar(false));
+    }
+    #[cfg(feature = "desktop")]
+    for access in [Access::Desktop, Access::DesktopView] {
+        assert!(access.shows_control_bar(false));
+    }
 }

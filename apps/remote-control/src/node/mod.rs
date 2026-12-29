@@ -124,6 +124,8 @@ pub enum RelayEvent<'a> {
 }
 
 pub struct Options {
+    /// Show control bars for background operations and file receiving. Desktop and interactive shells always show them.
+    pub show_command_bar: bool,
     pub key: PathBuf,
     /// In the service's helper: the lobby window is another process that
     /// may be closed (see `lobby_open`).
@@ -146,7 +148,7 @@ impl Options {
         #[cfg(win_mac_desktop)]
         let mut opts = host::HostArgs::defaults().node_options(false);
         #[cfg(not(win_mac_desktop))]
-        let mut opts = Self { key: PathBuf::new(), service: false, allow: Vec::new(), lan: false };
+        let mut opts = Self { key: PathBuf::new(), service: false, allow: Vec::new(), lan: false, show_command_bar: true };
         opts.key = key;
         opts.lan = false;
         #[cfg(win_mac_desktop)]
@@ -479,7 +481,7 @@ fn test_options() -> Options {
     #[cfg(win_mac_desktop)]
     return host::HostArgs::defaults().node_options(false);
     #[cfg(not(win_mac_desktop))]
-    Options { key: PathBuf::new(), service: false, allow: Vec::new(), lan: true }
+    Options { key: PathBuf::new(), service: false, allow: Vec::new(), lan: true, show_command_bar: true }
 }
 
 #[cfg(test)]
