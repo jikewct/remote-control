@@ -138,14 +138,15 @@ pub(crate) fn sas() -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn frame(rect: RECT) -> Result<desktop_frame::Frame> {
+pub(crate) fn frame(rect: RECT, mut buffer: Vec<u8>) -> Result<(desktop_frame::Frame, Duration)> {
     let rect = [rect.left, rect.top, rect.right, rect.bottom];
     let (width, height) = checked_size(rect)?;
-    let response = crate::pipe::call_system_bytes(
+    buffer.resize(desktop_frame::reply_limit(width, height)?, 0);
+    let (response, setup) = crate::pipe::call_system_bytes(
         &pipe_name(session_id()?), &serde_json::to_string(&Request::Capture { rect })?,
-        WAIT, desktop_frame::reply_limit(width, height)?,
+        WAIT, buffer,
     )?;
-    desktop_frame::Frame::decode(response, width, height)
+    Ok((desktop_frame::Frame::decode(response, width, height)?, setup))
 }
 fn checked_size(r: [i32; 4]) -> Result<(u32, u32)> {
     let width = u32::try_from(i64::from(r[2]) - i64::from(r[0])).context("invalid capture width")?;

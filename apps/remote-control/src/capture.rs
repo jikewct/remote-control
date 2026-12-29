@@ -8,7 +8,7 @@
 //! login and UAC screens), or when WGC fails, from DXGI desktop duplication,
 //! which draws the pointer into the image while a window is dragged.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use windows::{
@@ -109,8 +109,35 @@ impl Drop for GdiCapture {
     }
 }
 
+// 只记录耗时，不记录安全桌面的图像或输入内容。
+#[derive(Default)]
+struct BrokerCapture {
+    buffer: Vec<u8>,
+    since: Option<Instant>,
+    frames: u32,
+    setup: Duration,
+    reply: Duration,
+    upload: Duration,
+}
+
+impl BrokerCapture {
+    fn record(&mut self, start: Instant, setup: Duration, received: Instant) {
+        let elapsed = self.since.get_or_insert(start).elapsed();
+        self.frames += 1;
+        self.setup += setup;
+        self.reply += (received - start).saturating_sub(setup);
+        self.upload += received.elapsed();
+        if elapsed >= Duration::from_secs(1) {
+            let ms = |total: Duration| total.as_secs_f64() * 1000.0 / f64::from(self.frames);
+            log!("secure capture {:.1} fps, avg pipe setup {:.1} ms, capture+reply {:.1} ms, upload {:.1} ms",
+                f64::from(self.frames) / elapsed.as_secs_f64(), ms(self.setup), ms(self.reply), ms(self.upload));
+            *self = Self { buffer: std::mem::take(&mut self.buffer), since: Some(Instant::now()), ..Self::default() };
+        }
+    }
+}
+
 enum Source {
-    Broker { rect: windows::Win32::Foundation::RECT },
+    Broker { rect: windows::Win32::Foundation::RECT, capture: BrokerCapture },
     Dxgi { dupl: IDXGIOutputDuplication, diag: DxgiDiag },
     Wgc(Wgc),
     Agent(Agent),
@@ -185,7 +212,7 @@ impl Capture {
         if crate::desktop_broker::client_enabled() && crate::desktop_broker::follow()?.is_some() {
             let rect = unsafe { output.GetDesc()? }.DesktopCoordinates;
             return Ok(Capture {
-                src: Source::Broker { rect }, image: None, grabbed: false,
+                src: Source::Broker { rect, capture: BrokerCapture::default() }, image: None, grabbed: false,
                 width: (rect.right - rect.left) as u32, height: (rect.bottom - rect.top) as u32,
                 rotation: 0, hdr_info: crate::hdr::DisplayHdrInfo::sdr(), fp16: false,
             });
@@ -498,9 +525,13 @@ impl Capture {
             Source::Wgc(w) => w.grab(gpu, image, timeout_ms),
             Source::Agent(a) => a.grab(gpu, image, timeout_ms),
             Source::Gdi(gdi) => grab_gdi(gdi, image, gpu),
-            Source::Broker { rect } => {
-                let frame = crate::desktop_broker::frame(*rect)?;
+            Source::Broker { rect, capture } => {
+                let start = Instant::now();
+                let (frame, setup) = crate::desktop_broker::frame(*rect, std::mem::take(&mut capture.buffer))?;
+                let received = Instant::now();
                 unsafe { gpu.ctx.UpdateSubresource(image, 0, None, frame.pixels().as_ptr().cast(), self.width * 4, 0); }
+                capture.buffer = frame.into_buffer();
+                capture.record(start, setup, received);
                 let mut at = 0;
                 unsafe { QueryPerformanceCounter(&mut at)?; }
                 Ok(Grab::New { present_qpc: at })

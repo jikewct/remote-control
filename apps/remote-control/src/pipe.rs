@@ -125,6 +125,15 @@ fn read_message(h: HANDLE, deadline: Instant, limit: usize) -> Result<Vec<u8>> {
     }
 }
 
+// 截图长度上限由 Host 根据显示器尺寸计算。直接读入整帧缓冲区，避免逐块创建事件和复制。
+#[cfg(any(feature = "desktop", test))]
+fn read_frame_reply(h: HANDLE, deadline: Instant, mut buffer: Vec<u8>) -> Result<Vec<u8>> {
+    let (n, more) = transfer(h, deadline, |ov, n| unsafe { ReadFile(h, Some(&mut buffer), Some(n), Some(ov)) })?;
+    anyhow::ensure!(!more && n <= buffer.len(), "pipe message too large");
+    buffer.truncate(n);
+    Ok(buffer)
+}
+
 fn write_message(h: HANDLE, msg: &[u8], deadline: Instant) -> Result<()> {
     let (n, more) = transfer(h, deadline, |ov, n| unsafe { WriteFile(h, Some(msg), Some(n), Some(ov)) })?;
     anyhow::ensure!(!more && n == msg.len(), "short pipe write");
@@ -269,13 +278,13 @@ pub(crate) fn serve_bytes(name: &str, access: Access, handler: impl Fn(&str) -> 
 
 /// Sends and receives one message within the caller's total time budget.
 pub fn call(name: &str, msg: &str, wait: Duration) -> Result<String> {
-    decode_text_reply(call_checked(name, msg, wait, false, MAX_REQ_BYTES * 8)?)
+    decode_text_reply(call_checked(name, msg, wait, false, |h, until| read_message(h, until, MAX_REQ_BYTES * 8))?)
 }
 
 /// Privileged desktop clients must reject a pipe squatted by a user process.
 #[cfg(feature = "desktop")]
 pub(crate) fn call_system(name: &str, msg: &str, wait: Duration) -> Result<String> {
-    decode_text_reply(call_checked(name, msg, wait, true, MAX_REQ_BYTES * 8)?)
+    decode_text_reply(call_checked(name, msg, wait, true, |h, until| read_message(h, until, MAX_REQ_BYTES * 8))?)
 }
 
 fn decode_text_reply(reply: Vec<u8>) -> Result<String> {
@@ -285,11 +294,17 @@ fn decode_text_reply(reply: Vec<u8>) -> Result<String> {
 
 /// 帧响应由调用端传入经过尺寸验证的上限，继续验证 SYSTEM 所有者和服务 PID。
 #[cfg(feature = "desktop")]
-pub(crate) fn call_system_bytes(name: &str, msg: &str, wait: Duration, reply_limit: usize) -> Result<Vec<u8>> {
-    call_checked(name, msg, wait, true, reply_limit)
+pub(crate) fn call_system_bytes(name: &str, msg: &str, wait: Duration, buffer: Vec<u8>) -> Result<(Vec<u8>, Duration)> {
+    let start = Instant::now();
+    let mut setup = Duration::ZERO;
+    let reply = call_checked(name, msg, wait, true, |h, until| {
+        setup = start.elapsed();
+        read_frame_reply(h, until, buffer)
+    })?;
+    Ok((reply, setup))
 }
 
-fn call_checked(name: &str, msg: &str, wait: Duration, require_system: bool, reply_limit: usize) -> Result<Vec<u8>> {
+fn call_checked(name: &str, msg: &str, wait: Duration, require_system: bool, read_reply: impl FnOnce(HANDLE, Instant) -> Result<Vec<u8>>) -> Result<Vec<u8>> {
     #[cfg(not(feature = "desktop"))]
     let _ = require_system;
     let until = Instant::now() + wait;
@@ -328,7 +343,7 @@ fn call_checked(name: &str, msg: &str, wait: Duration, require_system: bool, rep
         }
         unsafe { SetNamedPipeHandleState(h, Some(&PIPE_READMODE_MESSAGE), None, None)?; }
         write_message(h, msg.as_bytes(), until)?;
-        let out = read_message(h, until, reply_limit)?;
+        let out = read_reply(h, until)?;
         anyhow::ensure!(!out.is_empty(), "empty reply (connection closed)");
         Ok(out)
     };
@@ -380,10 +395,12 @@ mod tests {
             assert!(Instant::now() < ready);
             std::thread::sleep(Duration::from_millis(10));
         }
-        let pixels = call_checked(&name, "pixels", Duration::from_secs(5), false, size).unwrap();
+        let pixels = call_checked(&name, "pixels", Duration::from_secs(5), false, |h, until| read_frame_reply(h, until, vec![0; size])).unwrap();
         assert_eq!(pixels.len(), size);
         assert!(pixels.iter().all(|&byte| byte == 0xFF));
-        let error = call_checked(&name, "pixels", Duration::from_secs(5), false, 65536).unwrap_err();
+        let short = call_checked(&name, "short", Duration::from_secs(5), false, |h, until| read_frame_reply(h, until, pixels)).unwrap();
+        assert_eq!(short, b"short");
+        let error = call_checked(&name, "pixels", Duration::from_secs(5), false, |h, until| read_frame_reply(h, until, vec![0; size - 1])).unwrap_err();
         assert!(error.is::<Connected>());
         assert!(format!("{error:#}").contains("too large"));
         assert!(decode_text_reply(vec![0xFF]).unwrap_err().is::<Connected>());

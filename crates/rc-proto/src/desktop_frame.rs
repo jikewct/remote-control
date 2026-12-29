@@ -72,6 +72,11 @@ impl Frame {
         Ok(Self(wire))
     }
 
+    /// GPU 上传后交还整帧缓冲区，供下一次管道读取复用。
+    pub fn into_buffer(self) -> Vec<u8> {
+        self.0
+    }
+
     pub fn pixels(&self) -> &[u8] {
         &self.0[HEADER_LEN..]
     }
@@ -86,7 +91,10 @@ mod tests {
         let pixels = [0, 255, 128, 255, 19, 0, 200, 255];
         let wire = encode_frame(2, 1, &pixels).unwrap();
         assert_eq!(&wire[..HEADER_LEN], &[65, 68, 66, 71, 2, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 8, 0, 0, 0, 8, 0, 0, 0]);
-        assert_eq!(Frame::decode(wire, 2, 1).unwrap().pixels(), pixels);
+        let buffer_ptr = wire.as_ptr();
+        let frame = Frame::decode(wire, 2, 1).unwrap();
+        assert_eq!(frame.pixels(), pixels);
+        assert_eq!(frame.into_buffer().as_ptr(), buffer_ptr);
         assert_eq!(reply_limit(1920, 1080).unwrap(), HEADER_LEN + 8_294_400);
         assert!(reply_limit(4096, 2160).unwrap() > 32 * 1024 * 1024);
     }
