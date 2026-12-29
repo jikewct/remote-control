@@ -609,6 +609,12 @@ impl Pace {
         }
     }
 
+    /// 主动截图没有垂直同步信号，按两次请求的开始时间计算剩余预算。
+    #[cfg(any(windows, test))]
+    pub(crate) fn capture_poll_wait(&self, last_start: Option<Instant>, now: Instant) -> Duration {
+        last_start.map_or(Duration::ZERO, |start| self.interval.saturating_sub(now.duration_since(start)))
+    }
+
     /// Next slot for still-frame refining: there is no display VSync pacing
     /// idle refines, so always space by a full frame interval (never the loose
     /// `0.5 / fps` VSync guard, which ran 60 Hz still refines at ~102–120 fps).
@@ -1150,6 +1156,18 @@ mod tests {
         assert_eq!(capture_wait(false, true, ms(120), ms(12)), ms(12));
         // Pending real frames always honor next_slot directly.
         assert_eq!(capture_wait(true, true, ms(5), ms(4)), ms(4));
+    }
+
+    #[test]
+    fn capture_polling_counts_work_and_tracks_target_fps() {
+        let start = Instant::now();
+        let pace = Pace::new(30, 60);
+        let work = Duration::from_millis(20);
+        assert_eq!(pace.capture_poll_wait(None, start), Duration::ZERO);
+        assert_eq!(pace.capture_poll_wait(Some(start), start + work), Duration::from_secs_f64(1.0 / 30.0) - work);
+        assert_eq!(pace.capture_poll_wait(Some(start), start + work * 2), Duration::ZERO);
+        assert_eq!(Pace::new(5, 60).capture_poll_wait(Some(start), start + work), Duration::from_millis(180));
+        assert_eq!(Pace::new(60, 60).capture_poll_wait(Some(start), start + work), Duration::ZERO);
     }
 
     #[test]

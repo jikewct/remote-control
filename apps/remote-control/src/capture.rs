@@ -8,7 +8,7 @@
 //! login and UAC screens), or when WGC fails, from DXGI desktop duplication,
 //! which draws the pointer into the image while a window is dragged.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use windows::{
@@ -76,10 +76,6 @@ pub struct DxgiDiag {
     pub zero_accumulated: u32,
 }
 
-/// Rate limit for the GDI `BitBlt` fallback backend (10 fps is plenty for
-/// static Winlogon / lock screens while keeping CPU/PCIe overhead minimal).
-const GDI_FRAME_INTERVAL: Duration = Duration::from_millis(100);
-
 struct GdiCapture {
     left: i32,
     top: i32,
@@ -90,7 +86,6 @@ struct GdiCapture {
     old_bmp: HGDIOBJ,
     bits: *const u8,
     last_pixels: Vec<u8>, // Scoped to this fixed-size DIB; empty on every capture rebuild.
-    last_grab: Option<Instant>,
     consecutive_black: u32,
     reported_all_black: bool,
 }
@@ -115,7 +110,7 @@ impl Drop for GdiCapture {
 }
 
 enum Source {
-    Broker { rect: windows::Win32::Foundation::RECT, last: Option<Instant> },
+    Broker { rect: windows::Win32::Foundation::RECT },
     Dxgi { dupl: IDXGIOutputDuplication, diag: DxgiDiag },
     Wgc(Wgc),
     Agent(Agent),
@@ -190,7 +185,7 @@ impl Capture {
         if crate::desktop_broker::client_enabled() && crate::desktop_broker::follow()?.is_some() {
             let rect = unsafe { output.GetDesc()? }.DesktopCoordinates;
             return Ok(Capture {
-                src: Source::Broker { rect, last: None }, image: None, grabbed: false,
+                src: Source::Broker { rect }, image: None, grabbed: false,
                 width: (rect.right - rect.left) as u32, height: (rect.bottom - rect.top) as u32,
                 rotation: 0, hdr_info: crate::hdr::DisplayHdrInfo::sdr(), fp16: false,
             });
@@ -285,7 +280,6 @@ impl Capture {
                     old_bmp,
                     bits: bits_ptr as *const u8,
                     last_pixels: Vec::new(),
-                    last_grab: None,
                     consecutive_black: 0,
                     reported_all_black: false,
                 }),
@@ -426,6 +420,11 @@ impl Capture {
         matches!(self.src, Source::Gdi(_))
     }
 
+    /// 本地 GDI 和安全桌面代理都按请求截图，由 Host 主动调度。
+    pub fn needs_capture_polling(&self) -> bool {
+        matches!(self.src, Source::Gdi(_) | Source::Broker { .. })
+    }
+
     /// Diagnostic counters when capturing via DXGI duplication.
     pub fn dxgi_diag(&self) -> Option<DxgiDiag> {
         match &self.src {
@@ -498,15 +497,10 @@ impl Capture {
             Source::Dxgi { dupl, diag } => grab_dxgi(dupl, diag, image, expected_fp16, gpu, timeout_ms),
             Source::Wgc(w) => w.grab(gpu, image, timeout_ms),
             Source::Agent(a) => a.grab(gpu, image, timeout_ms),
-            Source::Gdi(gdi) => grab_gdi(gdi, image, gpu, timeout_ms),
-            Source::Broker { rect, last } => {
-                if last.is_some_and(|at| at.elapsed() < GDI_FRAME_INTERVAL) {
-                    std::thread::sleep(Duration::from_millis(u64::from(timeout_ms)).min(Duration::from_millis(10)));
-                    return Ok(Grab::Timeout);
-                }
+            Source::Gdi(gdi) => grab_gdi(gdi, image, gpu),
+            Source::Broker { rect } => {
                 let frame = crate::desktop_broker::frame(*rect)?;
                 unsafe { gpu.ctx.UpdateSubresource(image, 0, None, frame.pixels().as_ptr().cast(), self.width * 4, 0); }
-                *last = Some(Instant::now());
                 let mut at = 0;
                 unsafe { QueryPerformanceCounter(&mut at)?; }
                 Ok(Grab::New { present_qpc: at })
@@ -636,21 +630,7 @@ fn remember_changed_gdi_frame(previous: &mut Vec<u8>, pixels: &[u8]) -> bool {
     true
 }
 
-fn grab_gdi(gdi: &mut GdiCapture, image: &ID3D11Texture2D, gpu: &Gpu, timeout_ms: u32) -> Result<Grab> {
-    if let Some(prev) = gdi.last_grab {
-        let elapsed = prev.elapsed();
-        if elapsed < GDI_FRAME_INTERVAL {
-            let rem = GDI_FRAME_INTERVAL - elapsed;
-            let cap_wait = Duration::from_millis(timeout_ms as u64);
-            if cap_wait < rem {
-                if !cap_wait.is_zero() {
-                    std::thread::sleep(cap_wait);
-                }
-                return Ok(Grab::Timeout);
-            }
-            std::thread::sleep(rem);
-        }
-    }
+fn grab_gdi(gdi: &mut GdiCapture, image: &ID3D11Texture2D, gpu: &Gpu) -> Result<Grab> {
     unsafe {
         let hdc_screen = GetDC(None);
         if hdc_screen.is_invalid() {
@@ -673,7 +653,6 @@ fn grab_gdi(gdi: &mut GdiCapture, image: &ID3D11Texture2D, gpu: &Gpu, timeout_ms
         if !GdiFlush().as_bool() {
             log!("GDI fallback: GdiFlush returned false");
         }
-        gdi.last_grab = Some(Instant::now());
         let byte_len = (gdi.width as usize) * (gdi.height as usize) * 4;
         let slice = std::slice::from_raw_parts(gdi.bits, byte_len);
         if is_bgrx_all_black(slice, gdi.width, gdi.height) {

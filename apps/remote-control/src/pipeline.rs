@@ -1817,6 +1817,7 @@ fn stream(
     // This round of refining so far: frames, bytes, since when (for the log).
     let mut refined = (0u32, 0usize, Instant::now());
     let mut due: Option<Instant> = None;
+    let mut last_poll_start = None;
     let mut last_new_frame = Instant::now();
     let mut last_change = Instant::now();
     // When the encoder's bitrate was last changed in place.
@@ -2005,6 +2006,19 @@ fn stream(
                     }
                 })
                 .expect("agent conversions are only constructed for Agent capture"),
+            _ if cap.needs_capture_polling() => {
+                // 等待不能阻塞编码器排空或错过待编码帧的时限。
+                let remaining = pace.capture_poll_wait(last_poll_start, Instant::now());
+                if !remaining.is_zero() && !wait.is_zero() {
+                    std::thread::sleep(remaining.min(wait));
+                }
+                if draining || remaining > wait {
+                    Ok(Grab::Timeout)
+                } else {
+                    last_poll_start = Some(Instant::now());
+                    cap.grab(gpu, 0)
+                }
+            }
             _ => cap.grab(gpu, wait_ms),
         }.context(backend)?;
         match grab {
