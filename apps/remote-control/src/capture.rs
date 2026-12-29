@@ -504,8 +504,8 @@ impl Capture {
                     std::thread::sleep(Duration::from_millis(u64::from(timeout_ms)).min(Duration::from_millis(10)));
                     return Ok(Grab::Timeout);
                 }
-                let pixels = crate::desktop_broker::frame(*rect)?;
-                unsafe { gpu.ctx.UpdateSubresource(image, 0, None, pixels.as_ptr().cast(), self.width * 4, 0); }
+                let frame = crate::desktop_broker::frame(*rect)?;
+                unsafe { gpu.ctx.UpdateSubresource(image, 0, None, frame.pixels().as_ptr().cast(), self.width * 4, 0); }
                 *last = Some(Instant::now());
                 let mut at = 0;
                 unsafe { QueryPerformanceCounter(&mut at)?; }

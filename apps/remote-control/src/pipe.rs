@@ -177,6 +177,11 @@ fn access_sddl(access: Access) -> &'static str {
 
 /// A single acceptor and a fixed pool; the kernel reports busy when all instances are occupied.
 pub fn serve(name: &str, access: Access, handler: impl Fn(&str) -> String + Send + Sync + 'static) -> Result<()> {
+    serve_bytes(name, access, move |request| handler(request).into_bytes())
+}
+
+/// 小型文本请求可返回原始二进制；认证、会话检查和超时与控制管道共用。
+pub(crate) fn serve_bytes(name: &str, access: Access, handler: impl Fn(&str) -> Vec<u8> + Send + Sync + 'static) -> Result<()> {
     let sddl = access_sddl(access);
     let mut sd = PSECURITY_DESCRIPTOR::default();
     unsafe {
@@ -206,7 +211,7 @@ pub fn serve(name: &str, access: Access, handler: impl Fn(&str) -> String + Send
             )) { continue; }
             let Ok(request) = std::str::from_utf8(&req) else { continue };
             let response = handler(request.trim());
-            if write_message(h.0, response.as_bytes(), Instant::now() + PEER_IO).is_ok() {
+            if write_message(h.0, &response, Instant::now() + PEER_IO).is_ok() {
                 // No unbounded FlushFileBuffers. The client closes after one complete
                 // response message; keep the handle alive until then, within a deadline.
                 let mut byte = [0u8];
@@ -264,16 +269,27 @@ pub fn serve(name: &str, access: Access, handler: impl Fn(&str) -> String + Send
 
 /// Sends and receives one message within the caller's total time budget.
 pub fn call(name: &str, msg: &str, wait: Duration) -> Result<String> {
-    call_checked(name, msg, wait, false)
+    decode_text_reply(call_checked(name, msg, wait, false, MAX_REQ_BYTES * 8)?)
 }
 
 /// Privileged desktop clients must reject a pipe squatted by a user process.
 #[cfg(feature = "desktop")]
 pub(crate) fn call_system(name: &str, msg: &str, wait: Duration) -> Result<String> {
-    call_checked(name, msg, wait, true)
+    decode_text_reply(call_checked(name, msg, wait, true, MAX_REQ_BYTES * 8)?)
 }
 
-fn call_checked(name: &str, msg: &str, wait: Duration, require_system: bool) -> Result<String> {
+fn decode_text_reply(reply: Vec<u8>) -> Result<String> {
+    // 已连接后的文本格式错误仍标记 Connected，调用端不能因此向其它节点重放请求。
+    String::from_utf8(reply).map_err(|error| Connected(error.into()).into())
+}
+
+/// 帧响应由调用端传入经过尺寸验证的上限，继续验证 SYSTEM 所有者和服务 PID。
+#[cfg(feature = "desktop")]
+pub(crate) fn call_system_bytes(name: &str, msg: &str, wait: Duration, reply_limit: usize) -> Result<Vec<u8>> {
+    call_checked(name, msg, wait, true, reply_limit)
+}
+
+fn call_checked(name: &str, msg: &str, wait: Duration, require_system: bool, reply_limit: usize) -> Result<Vec<u8>> {
     #[cfg(not(feature = "desktop"))]
     let _ = require_system;
     let until = Instant::now() + wait;
@@ -287,7 +303,7 @@ fn call_checked(name: &str, msg: &str, wait: Duration, require_system: bool) -> 
             Err(e) => return Err(anyhow!("{name}: {e}")),
         }
     };
-    let exchange = || -> Result<String> {
+    let exchange = || -> Result<Vec<u8>> {
         let h = HANDLE(f.as_raw_handle());
         #[cfg(feature = "desktop")]
         if require_system {
@@ -312,9 +328,9 @@ fn call_checked(name: &str, msg: &str, wait: Duration, require_system: bool) -> 
         }
         unsafe { SetNamedPipeHandleState(h, Some(&PIPE_READMODE_MESSAGE), None, None)?; }
         write_message(h, msg.as_bytes(), until)?;
-        let out = read_message(h, until, MAX_REQ_BYTES * 8)?;
+        let out = read_message(h, until, reply_limit)?;
         anyhow::ensure!(!out.is_empty(), "empty reply (connection closed)");
-        Ok(String::from_utf8(out)?)
+        Ok(out)
     };
     exchange().map_err(|e| {
         let closed = e.downcast_ref::<windows::core::Error>().is_some_and(|e| {
@@ -348,6 +364,29 @@ mod tests {
         let e = call(&name, "late", Duration::from_millis(100)).unwrap_err();
         assert!(e.is::<Connected>());
         assert!(e.chain().any(|e| e.downcast_ref::<io::Error>().is_some_and(|e| e.kind() == io::ErrorKind::TimedOut)), "{e:#}");
+        assert_eq!(call(&name, "next", Duration::from_secs(1)).unwrap(), "next");
+    }
+
+    #[test]
+    fn binary_replies_preserve_non_utf8_pixels_and_enforce_the_callers_limit() {
+        let name = format!(r"\\.\pipe\rc-test-binary-{}", std::process::id());
+        let server = name.clone();
+        let size = 8 * 1024 * 1024 + 17;
+        std::thread::spawn(move || serve_bytes(&server, Access::Owner, move |request| {
+            if request == "pixels" { vec![0xFF; size] } else { request.as_bytes().to_vec() }
+        }).unwrap());
+        let ready = Instant::now() + Duration::from_secs(3);
+        while call(&name, "ready", Duration::from_secs(1)).is_err() {
+            assert!(Instant::now() < ready);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let pixels = call_checked(&name, "pixels", Duration::from_secs(5), false, size).unwrap();
+        assert_eq!(pixels.len(), size);
+        assert!(pixels.iter().all(|&byte| byte == 0xFF));
+        let error = call_checked(&name, "pixels", Duration::from_secs(5), false, 65536).unwrap_err();
+        assert!(error.is::<Connected>());
+        assert!(format!("{error:#}").contains("too large"));
+        assert!(decode_text_reply(vec![0xFF]).unwrap_err().is::<Connected>());
         assert_eq!(call(&name, "next", Duration::from_secs(1)).unwrap(), "next");
     }
 

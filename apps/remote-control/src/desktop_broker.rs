@@ -2,9 +2,9 @@
 //! exposes only desktop inspection, bounded input and secure-desktop capture.
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
+use rc_proto::desktop_frame;
 use std::{
     cell::RefCell,
-    io::Cursor,
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
@@ -22,7 +22,6 @@ use windows::Win32::{
 pub mod service;
 static CLIENT: AtomicBool = AtomicBool::new(false);
 const WAIT: Duration = Duration::from_secs(2);
-const MAX_PIXELS: usize = 16_777_216;
 static MOUSE_EVENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static KEY_EVENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static CAPTURED_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -50,12 +49,6 @@ enum Event {
     Key { vk: u16, scan: u16, flags: u32, time: u32, extra: u64 },
 }
 #[derive(Serialize, Deserialize)]
-struct Frame {
-    width: u32,
-    height: u32,
-    png: String,
-}
-#[derive(Serialize, Deserialize)]
 struct Reply {
     value: Option<serde_json::Value>,
     error: Option<String>,
@@ -69,7 +62,7 @@ fn session_id() -> Result<u32> {
     Ok(session)
 }
 fn pipe_name(session: u32) -> String {
-    format!(r"\\.\pipe\AIDesk.Desktop.{session}.v1")
+    format!(r"\\.\pipe\AIDesk.Desktop.{session}.v2")
 }
 fn exchange(request: &Request) -> Result<serde_json::Value> {
     let reply = crate::pipe::call_system(&pipe_name(session_id()?), &serde_json::to_string(request)?, WAIT)?;
@@ -145,47 +138,23 @@ pub(crate) fn sas() -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn frame(rect: RECT) -> Result<Vec<u8>> {
-    let f: Frame = serde_json::from_value(exchange(&Request::Capture { rect: [rect.left, rect.top, rect.right, rect.bottom] })?)?;
-    let (width, height) = checked_size([rect.left, rect.top, rect.right, rect.bottom])?;
-    ensure!((f.width, f.height) == (width, height), "desktop frame size changed");
-    let data = unhex(&f.png)?;
-    let mut reader = png::Decoder::new(Cursor::new(data)).read_info()?;
-    ensure!(reader.info().width == width && reader.info().height == height, "PNG dimensions mismatch");
-    ensure!(reader.output_buffer_size() == width as usize * height as usize * 4, "invalid PNG format");
-    let mut pixels = vec![0; reader.output_buffer_size()];
-    let info = reader.next_frame(&mut pixels)?;
-    ensure!(info.color_type == png::ColorType::Rgba && info.bit_depth == png::BitDepth::Eight, "invalid PNG color type");
-    for p in pixels.chunks_exact_mut(4) {
-        p.swap(0, 2);
-    }
-    Ok(pixels)
+pub(crate) fn frame(rect: RECT) -> Result<desktop_frame::Frame> {
+    let rect = [rect.left, rect.top, rect.right, rect.bottom];
+    let (width, height) = checked_size(rect)?;
+    let response = crate::pipe::call_system_bytes(
+        &pipe_name(session_id()?), &serde_json::to_string(&Request::Capture { rect })?,
+        WAIT, desktop_frame::reply_limit(width, height)?,
+    )?;
+    desktop_frame::Frame::decode(response, width, height)
 }
 fn checked_size(r: [i32; 4]) -> Result<(u32, u32)> {
-    let w = i64::from(r[2]) - i64::from(r[0]);
-    let h = i64::from(r[3]) - i64::from(r[1]);
-    ensure!(w > 0 && h > 0 && w <= 16384 && h <= 16384 && w * h <= MAX_PIXELS as i64, "invalid capture rectangle");
-    Ok((w as u32, h as u32))
+    let width = u32::try_from(i64::from(r[2]) - i64::from(r[0])).context("invalid capture width")?;
+    let height = u32::try_from(i64::from(r[3]) - i64::from(r[1])).context("invalid capture height")?;
+    desktop_frame::pixel_bytes(width, height)?;
+    Ok((width, height))
 }
-fn hex(data: &[u8]) -> String {
-    const DIGITS: &[u8] = b"0123456789abcdef";
-    let mut s = String::with_capacity(data.len() * 2);
-    for &b in data {
-        s.push(DIGITS[(b >> 4) as usize] as char);
-        s.push(DIGITS[(b & 15) as usize] as char);
-    }
-    s
-}
-fn unhex(s: &str) -> Result<Vec<u8>> {
-    ensure!(s.len() % 2 == 0 && s.len() <= 32 * 1024 * 1024, "invalid frame payload");
-    s.as_bytes()
-        .chunks_exact(2)
-        .map(|p| {
-            let a = (p[0] as char).to_digit(16).context("invalid hex")?;
-            let b = (p[1] as char).to_digit(16).context("invalid hex")?;
-            Ok(((a << 4) | b) as u8)
-        })
-        .collect()
+fn control_reply(value: serde_json::Value) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(&Reply { value: Some(value), error: None })?)
 }
 
 /// Helper 先验证 SYSTEM 身份，再开放仅当前会话可调用的固定能力管道。
@@ -194,27 +163,30 @@ pub fn run_helper() -> Result<()> {
     service::initialize_logs("helper")?;
     crate::setup_process();
     crate::desktop::enable();
-    crate::pipe::serve(&pipe_name(session_id()?), crate::pipe::Access::SessionUser, |wire| {
-        let result = serde_json::from_str::<Request>(wire).map_err(anyhow::Error::from).and_then(handle_request);
-        let reply = match result {
-            Ok(value) => Reply { value: Some(value), error: None },
-            Err(e) => Reply { value: None, error: Some(e.to_string()) },
-        };
-        serde_json::to_string(&reply).unwrap_or_else(|_| "{\"error\":\"serialization failed\"}".into())
+    crate::pipe::serve_bytes(&pipe_name(session_id()?), crate::pipe::Access::SessionUser, |wire| {
+        let request = serde_json::from_str::<Request>(wire).map_err(anyhow::Error::from);
+        let capture = matches!(&request, Ok(Request::Capture { .. }));
+        match request.and_then(handle_request) {
+            Ok(reply) => reply,
+            Err(error) if capture => desktop_frame::encode_error(&error.to_string()),
+            Err(error) => serde_json::to_vec(&Reply { value: None, error: Some(error.to_string()) })
+                .unwrap_or_else(|_| b"{\"error\":\"serialization failed\"}".to_vec()),
+        }
     })
 }
-fn handle_request(request: Request) -> Result<serde_json::Value> {
+fn handle_request(request: Request) -> Result<Vec<u8>> {
     if matches!(request, Request::Ping) {
-        return Ok(serde_json::json!(1));
+        return control_reply(serde_json::json!(1));
     }
     // 每个管道工作线程独立跟随桌面，不能依赖服务线程或别的请求线程的附着状态。
     let desktop = crate::desktop::follow()?.context("helper desktop following is off")?;
     match request {
         Request::Ping => unreachable!("ping handled before desktop attachment"),
-        Request::Statistics => Ok(serde_json::json!({
+        Request::Statistics => control_reply(serde_json::json!({
             "mouse_events":MOUSE_EVENTS.load(Ordering::Relaxed),
             "key_events":KEY_EVENTS.load(Ordering::Relaxed),
             "captured_frames":CAPTURED_FRAMES.load(Ordering::Relaxed),
+            "frame_protocol":2, "frame_format":"bgra8",
         })),
         Request::Desktop => {
             // Win11 LockApp 可能留在 Default；Host 仍必须选择特权采集路径。
@@ -223,14 +195,14 @@ fn handle_request(request: Request) -> Result<serde_json::Value> {
             } else {
                 desktop
             };
-            Ok(serde_json::json!(name))
+            control_reply(serde_json::json!(name))
         }
         Request::Cursor => {
             let mut p = POINT::default();
             unsafe {
                 GetCursorPos(&mut p)?;
             }
-            Ok(serde_json::json!([p.x, p.y]))
+            control_reply(serde_json::json!([p.x, p.y]))
         }
         Request::Input { events } => {
             ensure!(events.len() <= 128, "too many input events");
@@ -263,7 +235,7 @@ fn handle_request(request: Request) -> Result<serde_json::Value> {
             ensure!(count as usize == inputs.len(), "Windows rejected input");
             MOUSE_EVENTS.fetch_add(mouse_events, Ordering::Relaxed);
             KEY_EVENTS.fetch_add(key_events, Ordering::Relaxed);
-            Ok(serde_json::json!(count))
+            control_reply(serde_json::json!(count))
         }
         Request::Capture { rect } => {
             let _capture = CAPTURE_LOCK.lock().map_err(|_| anyhow::anyhow!("capture worker poisoned"))?;
@@ -272,28 +244,17 @@ fn handle_request(request: Request) -> Result<serde_json::Value> {
                 "broker capture is only for a secure desktop"
             );
             let (width, height) = checked_size(rect)?;
-            let mut pixels = capture_pixels(rect, width, height)?;
-            for p in pixels.chunks_exact_mut(4) {
-                p.swap(0, 2);
-                p[3] = 255;
-            }
-            let mut encoded = Vec::new();
-            let mut encoder = png::Encoder::new(&mut encoded, width, height);
-            encoder.set_color(png::ColorType::Rgba);
-            encoder.set_depth(png::BitDepth::Eight);
-            encoder.set_compression(png::Compression::Fast);
-            encoder.write_header()?.write_image_data(&pixels)?;
-            ensure!(encoded.len() <= 15 * 1024 * 1024, "secure desktop frame too large");
+            let frame = capture_frame(rect, width, height)?;
             CAPTURED_FRAMES.fetch_add(1, Ordering::Relaxed);
-            Ok(serde_json::to_value(Frame { width, height, png: hex(&encoded) })?)
+            Ok(frame)
         }
         Request::Sas => {
             service::request_sas()?;
-            Ok(serde_json::json!(true))
+            control_reply(serde_json::json!(true))
         }
     }
 }
-fn capture_pixels(rect: [i32; 4], width: u32, height: u32) -> Result<Vec<u8>> {
+fn capture_frame(rect: [i32; 4], width: u32, height: u32) -> Result<Vec<u8>> {
     use windows::Win32::Graphics::Gdi::*;
     struct CaptureDc {
         screen: HDC,
@@ -342,7 +303,11 @@ fn capture_pixels(rect: [i32; 4], width: u32, height: u32) -> Result<Vec<u8>> {
         BitBlt(dc.memory, 0, 0, width as i32, height as i32, Some(dc.screen), rect[0], rect[1], SRCCOPY | CAPTUREBLT)?;
         let _ = GdiFlush();
         ensure!(!bits.is_null(), "null capture pixels");
-        Ok(std::slice::from_raw_parts(bits.cast::<u8>(), width as usize * height as usize * 4).to_vec())
+        // GDI 原始像素直接复制到二进制响应，不压缩、不交换 BGRA 通道。
+        let pixels = std::slice::from_raw_parts(bits.cast::<u8>(), desktop_frame::pixel_bytes(width, height)?);
+        let mut frame = desktop_frame::encode_frame(width, height, pixels)?;
+        for pixel in frame[desktop_frame::HEADER_LEN..].chunks_exact_mut(4) { pixel[3] = 255; }
+        Ok(frame)
     }
 }
 
@@ -368,7 +333,5 @@ mod tests {
         assert!(checked_size([i32::MIN, 0, i32::MAX, 10]).is_err());
         assert!(checked_size([0, 0, 16384, 16384]).is_err());
         assert_eq!(checked_size([-1920, 0, 0, 1080]).unwrap(), (1920, 1080));
-        assert_eq!(unhex(&hex(&[0, 15, 16, 255])).unwrap(), [0, 15, 16, 255]);
-        assert!(unhex("xx").is_err());
     }
 }

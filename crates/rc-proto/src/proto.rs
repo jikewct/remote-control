@@ -2228,6 +2228,7 @@ mod tests {
                 private_primary_switch: false,
                 multi_touch_supported: false,
                 host_mac,
+                desktop_resolution_supported: false,
             },
         };
         let (pc, mac) = (info(false).encode(), info(true).encode());
