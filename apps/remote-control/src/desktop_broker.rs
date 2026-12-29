@@ -105,8 +105,13 @@ pub fn enable_client() {
         CLIENT.store(available, Ordering::Release);
         if let Some(hint) = upgrade_hint(protocol) {
             crate::log!("{hint}");
+        } else if let Some(version) = protocol {
+            crate::log!(
+                "desktop service available=true, helper_protocol=v{version}, required_protocol=v{}, compatible=true; Host keeps its user token",
+                desktop_frame::VERSION
+            );
         } else {
-            crate::log!("desktop service available={available}; Host keeps its user token");
+            crate::log!("desktop service available=false; Host keeps its user token");
         }
     };
     poll();
