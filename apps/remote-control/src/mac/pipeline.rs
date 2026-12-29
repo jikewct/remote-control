@@ -890,7 +890,7 @@ fn stream(
             detached_display_supported: true,
             private_primary_switch: false,
             multi_touch_supported: false,
-            host_mac: true,
+            desktop_resolution_supported: false, host_mac: true,
         },
     };
     let mut sent_info = false;

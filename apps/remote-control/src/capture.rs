@@ -115,6 +115,7 @@ impl Drop for GdiCapture {
 }
 
 enum Source {
+    Broker { rect: windows::Win32::Foundation::RECT, last: Option<Instant> },
     Dxgi { dupl: IDXGIOutputDuplication, diag: DxgiDiag },
     Wgc(Wgc),
     Agent(Agent),
@@ -186,6 +187,14 @@ impl Capture {
     /// DXGI desktop duplication with optional FP16 HDR capture. When
     /// `allow_fp16` is false, opens plain SDR `DuplicateOutput` with `fp16 = false`.
     pub fn dxgi_with_hdr(gpu: &Gpu, output: &IDXGIOutput1, allow_fp16: bool) -> Result<Capture> {
+        if crate::desktop_broker::client_enabled() && crate::desktop_broker::follow()?.is_some() {
+            let rect = unsafe { output.GetDesc()? }.DesktopCoordinates;
+            return Ok(Capture {
+                src: Source::Broker { rect, last: None }, image: None, grabbed: false,
+                width: (rect.right - rect.left) as u32, height: (rect.bottom - rect.top) as u32,
+                rotation: 0, hdr_info: crate::hdr::DisplayHdrInfo::sdr(), fp16: false,
+            });
+        }
         let hdr_info = if allow_fp16 {
             device_name(output)
                 .map(|n| crate::hdr::query_display_hdr(&n, output))
@@ -394,7 +403,7 @@ impl Capture {
                 Ok(())
             }
             Source::Agent(a) => a.set_target_fps(fps, refresh_hz),
-            Source::Dxgi { .. } | Source::Gdi(_) => Ok(()),
+            Source::Dxgi { .. } | Source::Gdi(_) | Source::Broker { .. } => Ok(()),
         }
     }
 
@@ -432,6 +441,7 @@ impl Capture {
             Source::Wgc(_) => "WGC",
             Source::Agent(_) => "WGC in the user's agent",
             Source::Gdi(_) => "GDI BitBlt fallback",
+            Source::Broker { .. } => "SYSTEM secure-desktop broker",
         }
     }
 
@@ -489,6 +499,18 @@ impl Capture {
             Source::Wgc(w) => w.grab(gpu, image, timeout_ms),
             Source::Agent(a) => a.grab(gpu, image, timeout_ms),
             Source::Gdi(gdi) => grab_gdi(gdi, image, gpu, timeout_ms),
+            Source::Broker { rect, last } => {
+                if last.is_some_and(|at| at.elapsed() < GDI_FRAME_INTERVAL) {
+                    std::thread::sleep(Duration::from_millis(u64::from(timeout_ms)).min(Duration::from_millis(10)));
+                    return Ok(Grab::Timeout);
+                }
+                let pixels = crate::desktop_broker::frame(*rect)?;
+                unsafe { gpu.ctx.UpdateSubresource(image, 0, None, pixels.as_ptr().cast(), self.width * 4, 0); }
+                *last = Some(Instant::now());
+                let mut at = 0;
+                unsafe { QueryPerformanceCounter(&mut at)?; }
+                Ok(Grab::New { present_qpc: at })
+            },
         };
         if matches!(g, Ok(Grab::New { .. })) {
             self.grabbed = true;

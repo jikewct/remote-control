@@ -93,6 +93,9 @@ impl AutoUnlock {
 
 // Monitors may arrive before this attempt is selected as the control writer.
 pub(super) struct DpiRestore {
+    desktop_resolution: Option<(u16, u16)>,
+    resolution_supported: Option<bool>,
+    resolution_connected: bool,
     device: Option<String>,
     seen: HashSet<String>,
     early: Option<Vec<MonitorDesc>>,
@@ -101,6 +104,17 @@ pub(super) struct DpiRestore {
 }
 
 impl DpiRestore {
+    fn request_desktop_resolution(&mut self, ctrl: &CtrlTx) {
+        if !self.resolution_connected { return; }
+        let Some(supported) = self.resolution_supported else { return };
+        let Some((width, height)) = self.desktop_resolution.take() else { return };
+        if supported {
+            let _ = ctrl.send(Msg::SetDesktopResolution { width, height });
+        } else {
+            window::set_vdisplay_error(tr("远端不支持调整桌面分辨率，保留原设置。", "The host cannot change its desktop resolution; keeping its current mode.").into());
+        }
+    }
+
     fn first_reports<'a>(&mut self, list: &'a [MonitorDesc]) -> Vec<&'a MonitorDesc> {
         if self.device.is_none() { return Vec::new(); }
         if let Some(early) = &mut self.early {
@@ -127,6 +141,8 @@ impl DpiRestore {
     }
 
     pub(super) fn connected(&mut self, ctrl: &CtrlTx, #[cfg_attr(not(win_mac_desktop), allow(unused_variables))] hint: u8) {
+        self.resolution_connected = true;
+        self.request_desktop_resolution(ctrl);
         if let Some(early) = self.early.take() { self.observe(&early, ctrl); }
         #[cfg(win_mac_desktop)]
         self.unlock.connected(hint, ctrl);
@@ -146,6 +162,9 @@ pub(super) fn spawn_ctrl_read(
 ) -> (AbortHandle, watch::Receiver<u8>, Arc<Mutex<DpiRestore>>) {
     let device = input.then(crate::quality::current_device_id).flatten();
     let dpi = Arc::new(Mutex::new(DpiRestore {
+        desktop_resolution: sh.desktop_resolution,
+        resolution_supported: None,
+        resolution_connected: false,
         #[cfg(win_mac_desktop)]
         unlock: AutoUnlock::new(device.clone()),
         device,
@@ -176,6 +195,11 @@ pub(super) fn spawn_ctrl_read(
             match m {
                 Msg::LockKeysReady { supported } if input => { ack.send_replace(supported); }
                 Msg::Info { width, height, encoder, streaming: s } => {
+                    {
+                        let mut dpi = reader_dpi.lock().unwrap();
+                        dpi.resolution_supported = Some(s.desktop_resolution_supported);
+                        dpi.request_desktop_resolution(&sh.ctrl);
+                    }
                     let _ = sh.startup.info.set(Instant::now());
                     local().popouts.store(s.detached_display_supported, Ordering::Release);
                     local().private_switch.store(s.private_primary_switch, Ordering::Release);
@@ -305,6 +329,14 @@ pub(super) fn spawn_ctrl_read(
                         other => {
                             log!("gamepad: host driver status {other}: {error}");
                         }
+                    }
+                }
+                Msg::DesktopResolutionResult { width, height, error } => {
+                    if error.is_empty() {
+                        log!("desktop resolution applied: {width}x{height}");
+                    } else {
+                        log!("desktop resolution failed: {error}");
+                        window::set_vdisplay_error(format!("{}: {error}", tr("桌面分辨率调整失败", "Desktop resolution change failed")));
                     }
                 }
                 Msg::VirtualDisplayError { message } => {
@@ -459,8 +491,30 @@ mod tests {
     }
 
     #[test]
+    fn desktop_resolution_waits_for_host_capability_and_selected_writer() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let ctrl = CtrlTx::new(tx, Instant::now());
+        let mut restore = DpiRestore {
+            desktop_resolution: Some((1920, 1080)), resolution_supported: None, resolution_connected: false,
+            device: None, seen: HashSet::new(), early: None,
+            #[cfg(win_mac_desktop)] unlock: AutoUnlock::new(None),
+        };
+        restore.request_desktop_resolution(&ctrl);
+        assert!(rx.try_recv().is_err());
+        restore.resolution_supported = Some(true);
+        restore.request_desktop_resolution(&ctrl);
+        assert!(rx.try_recv().is_err());
+        restore.resolution_connected = true;
+        restore.request_desktop_resolution(&ctrl);
+        assert_eq!(rx.try_recv().unwrap().msg, Msg::SetDesktopResolution { width: 1920, height: 1080 });
+        restore.request_desktop_resolution(&ctrl);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn monitor_dpi_applies_once_after_writer_selection_and_on_hotplug() {
         let mut restore = DpiRestore {
+            desktop_resolution: None, resolution_supported: None, resolution_connected: false,
             device: Some("host".into()),
             seen: HashSet::new(),
             early: Some(Vec::new()),

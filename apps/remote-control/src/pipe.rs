@@ -264,6 +264,18 @@ pub fn serve(name: &str, access: Access, handler: impl Fn(&str) -> String + Send
 
 /// Sends and receives one message within the caller's total time budget.
 pub fn call(name: &str, msg: &str, wait: Duration) -> Result<String> {
+    call_checked(name, msg, wait, false)
+}
+
+/// Privileged desktop clients must reject a pipe squatted by a user process.
+#[cfg(feature = "desktop")]
+pub(crate) fn call_system(name: &str, msg: &str, wait: Duration) -> Result<String> {
+    call_checked(name, msg, wait, true)
+}
+
+fn call_checked(name: &str, msg: &str, wait: Duration, require_system: bool) -> Result<String> {
+    #[cfg(not(feature = "desktop"))]
+    let _ = require_system;
     let until = Instant::now() + wait;
     let f = loop {
         match std::fs::OpenOptions::new().read(true).write(true).custom_flags(FILE_FLAG_OVERLAPPED.0).open(name) {
@@ -277,6 +289,27 @@ pub fn call(name: &str, msg: &str, wait: Duration) -> Result<String> {
     };
     let exchange = || -> Result<String> {
         let h = HANDLE(f.as_raw_handle());
+        #[cfg(feature = "desktop")]
+        if require_system {
+            use windows::Win32::{
+                Security::{Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT}, IsWellKnownSid, OWNER_SECURITY_INFORMATION, WinLocalSystemSid},
+                System::Pipes::GetNamedPipeServerProcessId,
+            };
+            // 普通用户不能打开受保护的 SYSTEM 进程。先核对管道所有者，再核对 SCM 服务和直属代理 PID。
+            let mut owner = PSID::default();
+            let mut descriptor = PSECURITY_DESCRIPTOR::default();
+            unsafe {
+                GetSecurityInfo(h, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION, Some(&mut owner), None, None, None, Some(&mut descriptor))
+                    .ok().context("read desktop pipe owner")?;
+            }
+            let _descriptor = LocalAllocation(HLOCAL(descriptor.0));
+            anyhow::ensure!(!owner.0.is_null() && unsafe {
+                IsWellKnownSid(owner, WinLocalSystemSid).as_bool() || IsWellKnownSid(owner, WinBuiltinAdministratorsSid).as_bool()
+            }, "desktop pipe must be owned by SYSTEM or Administrators");
+            let mut pid = 0;
+            unsafe { GetNamedPipeServerProcessId(h, &mut pid).context("identify desktop pipe server")?; }
+            anyhow::ensure!(crate::desktop_broker::service::owns_process(pid), "desktop pipe server does not belong to the installed service");
+        }
         unsafe { SetNamedPipeHandleState(h, Some(&PIPE_READMODE_MESSAGE), None, None)?; }
         write_message(h, msg.as_bytes(), until)?;
         let out = read_message(h, until, MAX_REQ_BYTES * 8)?;

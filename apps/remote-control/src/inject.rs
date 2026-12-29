@@ -152,8 +152,22 @@ fn follow_desktop(force: bool) {
 }
 
 fn send(inputs: &[INPUT]) -> bool {
+    if crate::desktop_broker::client_enabled() && !crate::desktop::user_desktop_shown() {
+        match crate::desktop_broker::send(inputs) {
+            Ok(count) => return count as usize == inputs.len(),
+            Err(error) => {
+                let count = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if count.is_power_of_two() { crate::log!("desktop service input failed ({count} times): {error:#}"); }
+                return false;
+            }
+        }
+    }
     follow_desktop(false);
     let mut n = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
+    if n as usize != inputs.len() && crate::desktop_broker::client_enabled() {
+        // UIPI may also reject input to an elevated window on the Default desktop.
+        if let Ok(sent) = crate::desktop_broker::send(&inputs[n as usize..]) { n += sent; }
+    }
     if n as usize != inputs.len() && crate::desktop::enabled() {
         follow_desktop(true);
         n = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
@@ -1055,6 +1069,11 @@ impl Injector {
 
     /// Where the pointer is, as a stream position.
     pub fn cursor(&self) -> (u16, u16) {
+        if crate::desktop_broker::client_enabled() {
+            if let Ok(p) = crate::desktop_broker::cursor() {
+                return desktop_to_stream(&self.display, p.x, p.y);
+            }
+        }
         follow_desktop(false);
         let mut p = POINT::default();
         if unsafe { GetCursorPos(&mut p) }.is_err() {

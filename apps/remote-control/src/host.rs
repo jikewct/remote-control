@@ -390,6 +390,7 @@ pub async fn session(
     #[cfg(windows)] startup: pipeline::StartupTiming,
 ) -> Result<()> {
     let id = conn.stable_id();
+    let _desktop_resolution = crate::desktop_resolution::SessionLease::new(id);
     let private_child = hello.private_grant.is_some();
     let mut disconnect_grace = crate::privacy::RECONNECT_GRACE;
     let mut cancelled_prepare = None;
@@ -963,6 +964,7 @@ async fn stream(
                 { continue; }
                 if let Msg::Info { streaming, .. } = &mut m {
                     streaming.multi_touch_supported = cfg!(windows) && !read_only;
+                    streaming.desktop_resolution_supported = cfg!(windows) && allow_privacy;
                 }
                 if read_only && let Msg::Monitors { list, .. } = &mut m {
                     for screen in list { screen.dpi_min_percent = 0; screen.dpi_max_percent = 0; }
@@ -1751,7 +1753,7 @@ fn normalize_ime_up(msg: Msg) -> (Msg, Option<u32>) {
 fn host_message_allowed(msg: &Msg, read_only: bool, allow_privacy: bool) -> bool {
     match msg {
         Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayClose { .. } | Msg::VirtualDisplayDriverInstall
-        | Msg::SetMonitorDpi { .. } | Msg::GamepadDriverInstall | Msg::SetPrivacyScreen { .. }
+        | Msg::SetMonitorDpi { .. } | Msg::SetDesktopResolution { .. } | Msg::GamepadDriverInstall | Msg::SetPrivacyScreen { .. }
         | Msg::Unlock { .. } => !read_only && allow_privacy,
         Msg::Ping { .. } | Msg::NeedKey { .. } | Msg::SetCodec { .. } | Msg::Quality(_) | Msg::Throttle { .. } | Msg::SelectMonitor { .. } => true,
         _ => !read_only,
@@ -1800,6 +1802,23 @@ async fn display_op_worker(
         #[cfg(target_os = "macos")]
         let revision = crate::monitors::ready(&sh.monitors, generation);
         match msg {
+            Msg::SetDesktopResolution { width, height } => {
+                let current = crate::monitors::snapshot(&sh.monitors);
+                let active = sh.monitors.active_id();
+                let monitor = active.as_ref().and_then(|id| current.iter().find(|m| &m.id == id))
+                    .or_else(|| current.iter().find(|m| m.primary)).cloned();
+                let result = match monitor {
+                    Some(monitor) => tokio::task::spawn_blocking(move || {
+                        crate::desktop_resolution::apply(session_id, &monitor, width, height)
+                    }).await?,
+                    None => Err(anyhow::anyhow!("显示器尚未就绪")),
+                };
+                let error = result.err().map(|e| format!("{e:#}")).unwrap_or_default();
+                log!("desktop resolution requested {width}x{height}: {error}");
+                let _ = wtx.send(Msg::DesktopResolutionResult { width, height, error });
+                #[cfg(windows)]
+                let _ = wtx.send(crate::monitors::refresh_after_change(&sh.monitors));
+            }
             Msg::SetMonitorDpi { monitor_id, dpi_percent } if !read_only => {
                 let Some(m) = crate::monitors::snapshot(&sh.monitors).into_iter().find(|m| m.id == monitor_id)
                     else { continue; };
@@ -2525,6 +2544,9 @@ async fn control_loop(
                 },
                 Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayClose { .. } | Msg::SetMonitorDpi { .. } =>
                     Msg::VirtualDisplayError { message: error.into() },
+                Msg::SetDesktopResolution { width, height } => Msg::DesktopResolutionResult {
+                    width, height, error: error.into(),
+                },
                 Msg::SetPrivacyScreen { .. } => Msg::PrivacyScreenState {
                     on: privacy.is_active(), error: error.into(), allowed: false, physical: privacy.is_physical_active(),
                 },
@@ -2539,7 +2561,7 @@ async fn control_loop(
         }
         if matches!(msg, Msg::VirtualDisplayCreate { .. } | Msg::VirtualDisplayClose { .. }
             | Msg::VirtualDisplayDriverInstall | Msg::SetPrivacyScreen { .. } | Msg::SetMonitorDpi { .. }
-            | Msg::SelectMonitor { .. })
+            | Msg::SetDesktopResolution { .. } | Msg::SelectMonitor { .. })
             || (!cfg!(target_os = "macos") && matches!(msg, Msg::SendSas))
         {
             if matches!(msg, Msg::SelectMonitor { .. }) {
@@ -3299,6 +3321,7 @@ mod tests {
             Msg::VirtualDisplayClose { id: "a".into() },
             Msg::VirtualDisplayDriverInstall,
             Msg::SetMonitorDpi { monitor_id: "a".into(), dpi_percent: 125 },
+            Msg::SetDesktopResolution { width: 1920, height: 1080 },
             Msg::GamepadDriverInstall,
             Msg::SetPrivacyScreen { on: false, prefer_physical: false },
             Msg::Unlock { secret: String::new(), is_pin: true, auto: true },

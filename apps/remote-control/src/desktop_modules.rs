@@ -34,6 +34,8 @@ mod desktop;
 #[cfg(windows)]
 mod desktop_icons;
 #[cfg(win_mac_desktop)]
+mod desktop_resolution;
+#[cfg(win_mac_desktop)]
 #[cfg_attr(target_os = "macos", path = "mac/encode.rs")]
 mod encode;
 #[cfg_attr(target_os = "macos", path = "mac/gamepad.rs")]

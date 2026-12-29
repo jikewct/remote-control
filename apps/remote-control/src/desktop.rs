@@ -82,6 +82,10 @@ pub(crate) fn follow_touch() -> Result<Option<String>> {
 
 fn follow_input(max_age: Duration, touch_only: bool) -> Result<Option<String>> {
     if !enabled() {
+        #[cfg(feature = "desktop")]
+        if crate::desktop_broker::client_enabled() {
+            return crate::desktop_broker::follow();
+        }
         return Ok(None);
     }
     if !max_age.is_zero()
@@ -242,6 +246,10 @@ pub(crate) fn session_locked(service: bool) -> Option<bool> {
 /// Whether the input desktop is no longer the one this thread follows.
 pub fn switched() -> bool {
     if !enabled() {
+        #[cfg(feature = "desktop")]
+        if crate::desktop_broker::client_enabled() {
+            return crate::desktop_broker::switched();
+        }
         return false;
     }
     let Ok((d, name)) = open_input(false) else { return false };

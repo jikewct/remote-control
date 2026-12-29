@@ -48,6 +48,8 @@ mod macsys;
 mod macmedia;
 mod sessions;
 mod stats;
+#[cfg(all(windows, feature = "desktop"))]
+mod desktop_broker;
 mod store;
 mod term;
 #[cfg_attr(unix, path = "unix/term_proc.rs")]

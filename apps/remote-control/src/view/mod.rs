@@ -91,6 +91,9 @@ pub struct ViewArgs {
     /// The host's name, for the window title.
     #[arg(long)]
     name: Option<String>,
+    /// Temporarily set the Windows desktop size; restore it on disconnect.
+    #[arg(long, value_parser = ["1280x720", "1600x900", "1920x1080", "2560x1440", "3840x2160"], conflicts_with = "view_only")]
+    desktop_resolution: Option<String>,
     /// Highest bitrate in Mbit/s, instead of this device's choice in the Display
     /// menu (for tests; not saved).
     #[arg(long)]
@@ -421,6 +424,7 @@ pub(super) fn format_dial_funnel(f: &net::DialFunnel, retried: bool) -> String {
 }
 
 struct Shared {
+    desktop_resolution: Option<(u16, u16)>,
     ctrl: CtrlTx,
     caps: watch::Sender<u8>,
     active_conn: Mutex<Connection>,
@@ -1104,7 +1108,7 @@ pub fn run_preview(name: &str, no_display: bool, start_full: bool) -> Result<()>
     crate::quality::connect(plain_tx.clone());
     crate::quality::set_streaming(
         (2560, 1440),
-        crate::proto::Streaming { fps: 120, max_kbps: 25_000, can444: true, yuv444: false, detached_display_supported: false, private_primary_switch: false, multi_touch_supported: false, host_mac: false },
+        crate::proto::Streaming { fps: 120, max_kbps: 25_000, can444: true, yuv444: false, detached_display_supported: false, private_primary_switch: false, multi_touch_supported: false, desktop_resolution_supported: false, host_mac: false },
     );
     let _ = crate::audio::config::start("preview-device");
     crate::audio::config::connect(plain_tx);

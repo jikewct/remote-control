@@ -13,6 +13,9 @@ pub use crate::{RelayEvent, RelayOptions};
 
 pub type NodeRequest = Arc<dyn Fn(&str) -> Result<String> + Send + Sync>;
 
+#[cfg(all(windows, feature = "desktop"))]
+pub use crate::desktop_broker::service::execute as execute_windows_service_command;
+
 #[cfg(feature = "desktop")]
 pub use crate::audio::agent::serve as audio_agent;
 #[cfg(all(feature = "desktop", target_os = "macos"))]
@@ -237,6 +240,8 @@ pub fn ui(
 #[cfg(feature = "desktop")]
 pub fn host_process<T: Send + 'static>(run: impl FnOnce() -> T + Send + 'static) -> T {
     crate::setup_process();
+    #[cfg(windows)]
+    crate::desktop_broker::enable_client();
     #[cfg(target_os = "macos")]
     {
         crate::macsys::ask_host_permissions();

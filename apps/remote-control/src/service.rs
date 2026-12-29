@@ -151,6 +151,9 @@ pub fn redirect_to(path: &std::path::Path) -> Result<()> {
 
 /// Asks the service to press Ctrl+Alt+Del (from the helper or any admin process).
 pub fn request_sas() -> Result<()> {
+    if crate::desktop_broker::client_enabled() {
+        return crate::desktop_broker::sas();
+    }
     let r = pipe::call(SVC_PIPE, "sas", Duration::from_secs(2)).context("Ctrl+Alt+Del needs the service (install-service)")?;
     if r != "ok" {
         bail!("service: {r}");
@@ -591,7 +594,7 @@ impl Drop for Helper {
 
 /// Ctrl+Alt+Del through sas.dll. Windows ignores it unless the
 /// SoftwareSASGeneration policy (set by install) allows services to send it.
-fn send_sas() -> Result<()> {
+pub(crate) fn send_sas() -> Result<()> {
     unsafe {
         let lib = LoadLibraryW(w!("sas.dll")).context("load sas.dll")?;
         let f = GetProcAddress(lib, s!("SendSAS")).context("SendSAS not found")?;

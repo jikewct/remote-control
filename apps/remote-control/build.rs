@@ -30,8 +30,14 @@ fn main() {
         ("has_local_stress", "../../tools/stress/fullstack_stress_tests.rs"),
         ("has_local_weak_net", "../../tools/stress/weak_net_tests.rs"),
     ] {
-        println!("cargo:rerun-if-changed={file}");
-        if std::path::Path::new(file).is_file() {
+        let file = std::path::Path::new(file);
+        // 缺少本地测试文件时监听最近的现有父目录，同时保留新增测试文件的自动发现。
+        let mut watched = file;
+        while !watched.exists() {
+            watched = watched.parent().expect("local test path has an existing ancestor");
+        }
+        println!("cargo:rerun-if-changed={}", watched.display());
+        if file.is_file() {
             println!("cargo:rustc-cfg={cfg}");
         }
     }

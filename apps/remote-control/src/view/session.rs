@@ -351,6 +351,12 @@ pub(super) fn run_connected(
         spec.caps.set(hello_caps.clone()).expect("single initial desktop session");
     }
     let sh = Arc::new(Shared {
+        desktop_resolution: if !a.view_only && a.display.is_none() {
+            a.desktop_resolution.as_deref().and_then(|size| {
+                let (w, h) = size.split_once('x')?;
+                Some((w.parse().ok()?, h.parse().ok()?))
+            })
+        } else { None },
         ctrl: ctrl_tx.clone(),
         caps,
         active_conn: Mutex::new(conn.clone()),
