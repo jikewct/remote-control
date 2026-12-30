@@ -20,6 +20,8 @@ pub use crate::desktop_broker::service::execute as execute_windows_service_comma
 pub use crate::audio::agent::serve as audio_agent;
 #[cfg(all(feature = "desktop", target_os = "macos"))]
 pub use crate::privacy::run_cover as privacy_cover;
+#[cfg(all(feature = "desktop", target_os = "macos"))]
+pub use crate::macsys::host_permissions as mac_host_permissions;
 #[cfg(feature = "desktop")]
 pub use crate::view::EmbeddedView;
 
