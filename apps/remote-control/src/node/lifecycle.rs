@@ -303,6 +303,7 @@ impl Node {
             peers,
             account_peers: BTreeSet::new(),
             codes,
+            assistance: None,
             batch,
             pending_enrolls,
             asking: None,

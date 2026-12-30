@@ -1471,6 +1471,16 @@ async fn send_admin_denied(send: &mut iroh::endpoint::SendStream) {
     let _ = tokio::time::timeout(Duration::from_secs(2), send.stopped()).await;
 }
 
+// 仅已通过握手兑换本机临时码的对端可以请求一次桌面确认。其他权限仍只走原策略。
+#[cfg(win_mac_desktop)]
+fn assistance_token(st: &St, peer: EndpointId, access: Access) -> Option<[u8; 8]> {
+    if st.access_policy.is_none() || !matches!(access, Access::Desktop | Access::DesktopView)
+        || st.store.is_forgotten(&peer) { return None; }
+    let token = st.assistance?;
+    st.codes.iter().any(|c| c.token == token && c.by == Some(peer)
+        && c.made.elapsed() < Duration::from_secs(300)).then_some(token)
+}
+
 // Check before consulting any current session, LINGER slot or service handoff.
 pub(super) fn check_access(
     st: &St, device: &EndpointId, access: Access, unlocked: impl FnOnce() -> bool,
@@ -1574,7 +1584,7 @@ enum Admitted {
     },
     /// The local user decides.
     #[cfg(win_mac_desktop)]
-    Ask(Kind, String, Option<watch::Receiver<bool>>),
+    Ask(Kind, String, Option<watch::Receiver<bool>>, Option<[u8; 8]>),
     /// Non-auto-accept device requested `--admin`.
     #[cfg(win_mac_desktop)]
     AdminDenied,
@@ -1629,6 +1639,16 @@ async fn admit_inner(
         if !desktop_shown() && st.hosting.as_ref().is_some_and(|h| h.term_granted && h.uses == 0) {
             st.hosting = None;
         }
+        #[cfg(win_mac_desktop)]
+        let assistance = assistance_token(&st, device, access);
+        #[cfg(win_mac_desktop)]
+        let auto_accept = if assistance.is_some() {
+            if !desktop_shown() { return Err(net::CLOSE_LOCKED); }
+            false
+        } else {
+            checked_auto_accept(&st, &device, access, desktop_shown)?
+        };
+        #[cfg(not(win_mac_desktop))]
         let auto_accept = checked_auto_accept(&st, &device, access, desktop_shown)?;
         #[cfg(win_mac_desktop)]
         check_update_handoff(&sh.pending_update)?;
@@ -1716,6 +1736,7 @@ async fn admit_inner(
                 })
             });
             let kind = match (&listed, met) {
+                _ if assistance.is_some() => Kind::New { via_code: true },
                 (Some(_), _) if is_term => Kind::Terminal { trusted: true, via_code: false },
                 (Some(_), _) => Kind::Trusted,
                 (None, _) if st.account_peers.contains(&device) => Kind::Account { terminal: is_term },
@@ -1731,7 +1752,7 @@ async fn admit_inner(
             }
             st.asking = Some(name.clone());
             let visibility = (listed.is_none() && met == Some(Met::Lan)).then(|| sh.lan_visibility.subscribe());
-            Admitted::Ask(kind, name, visibility)
+            Admitted::Ask(kind, name, visibility, assistance)
         }
     };
     match admitted {
@@ -1743,9 +1764,9 @@ async fn admit_inner(
             return Ok(None);
         }
         #[cfg(win_mac_desktop)]
-        Admitted::Ask(kind, name, visibility) => {
+        Admitted::Ask(kind, name, visibility, assistance) => {
             drop(_admission);
-            prompt = (kind, name, visibility);
+            prompt = (kind, name, visibility, assistance);
         }
         Admitted::Auto { shown, token, new_slot, yielded_from, evicted } => {
             if let Some(old_id) = yielded_from {
@@ -1795,7 +1816,7 @@ async fn admit_inner(
     }
     #[cfg(win_mac_desktop)]
     {
-        let (kind, name, mut visibility) = prompt;
+        let (kind, name, mut visibility, assistance) = prompt;
         sh.changed();
         let _ = send.write_all(waiting).await;
         log!("asking whether {name} ({}) may control this computer", device.fmt_short());
@@ -1818,6 +1839,12 @@ async fn admit_inner(
         log!("answer for {name}: {answer:?}");
         let mut st = sh.st.lock().unwrap();
         st.asking = None;
+        if let Some(token) = assistance {
+            // 用户答复时再次检查撤销、超时、换码，拒绝或超时同样消费邀请。
+            if assistance_token(&st, device, access) != Some(token) { return Err(net::CLOSE_DENIED); }
+            st.assistance = None;
+            st.codes.retain(|c| c.token != token);
+        }
         #[cfg(win_mac_desktop)]
         check_update_handoff(&sh.pending_update)?;
         if !desktop_shown() { return Err(net::CLOSE_LOCKED); }
@@ -1825,6 +1852,7 @@ async fn admit_inner(
             Answer::Deny => return Err(net::CLOSE_DENIED),
             Answer::NoAnswer | Answer::Cancelled => return Err(net::CLOSE_NO_ANSWER),
             Answer::Allow => {}
+            Answer::AllowAlways if assistance.is_some() => return Err(net::CLOSE_DENIED),
             Answer::AllowAlways => {
                 // As if the user had made it "my device" in the lobby.
                 if let Some(d) = st.store.get_mut(&device).filter(|d| !d.auto_accept) {
@@ -1845,7 +1873,7 @@ async fn admit_inner(
                 return Err(net::CLOSE_BUSY);
             }
         }
-        let auto_accept = st.store.get(&device).is_some_and(|d| d.auto_accept);
+        let auto_accept = assistance.is_none() && st.store.get(&device).is_some_and(|d| d.auto_accept);
         let new_slot = st.hosting.is_none();
         let token = start_hosting(sh, &mut st, device, &name, access);
         if let Some(h) = st.hosting.as_mut() {
@@ -2156,4 +2184,39 @@ fn embedded_command_bar_setting_preserves_interactive_indicators() {
     for access in [Access::Desktop, Access::DesktopView] {
         assert!(access.shows_control_bar(false));
     }
+}
+
+#[cfg(all(test, win_mac_desktop))]
+#[tokio::test]
+async fn assistance_requires_a_live_redeemed_code_and_only_permits_a_desktop_prompt() -> Result<()> {
+    let dir = super::handoff_tests::temp_dir("assistance");
+    std::fs::write(dir.join("settings.txt"), "public_relays=0\nlan_visible=0\n")?;
+    let mut opts = test_options();
+    opts.key = dir.join("device.key");
+    opts.lan = false;
+    let node = Node::start(opts).await?;
+    let peer = SecretKey::generate().public();
+    let other = SecretKey::generate().public();
+    node.issue_code(true)?;
+    {
+        let mut st = node.sh.st.lock().unwrap();
+        st.access_policy = Some(Arc::new(|_, _| false));
+        st.store.add(peer).auto_accept = true;
+        assert_eq!(assistance_token(&st, peer, Access::Desktop), None);
+        st.codes.last_mut().unwrap().by = Some(peer);
+        assert!(assistance_token(&st, peer, Access::Desktop).is_some());
+        assert_eq!(assistance_token(&st, other, Access::Desktop), None);
+        for access in [Access::Gui, Access::Shell, Access::Command, Access::Put, Access::Get, Access::AdminWrite] {
+            assert_eq!(assistance_token(&st, peer, access), None);
+            assert!(checked_auto_accept(&st, &peer, access, || true).is_err());
+        }
+        st.codes.last_mut().unwrap().made = Instant::now() - Duration::from_secs(301);
+        assert_eq!(assistance_token(&st, peer, Access::Desktop), None);
+    }
+    node.issue_code(true)?;
+    assert!(node.request("assist-cancel").starts_with("ok\t"));
+    assert!(node.sh.st.lock().unwrap().assistance.is_none());
+    node.stop().await;
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
 }

@@ -693,8 +693,8 @@ impl Shared {
         // when the LAN or room no longer shows it.
         let lan_met = st.peers.get(&from).is_some_and(|p| matches!(p.met, Some(Met::Lan | Met::Room)));
         if let Some(t) = token
-            && st.store.get(&from).is_none()
-            && (lan_met || !known(&st))
+            && ((st.assistance == Some(t) && !st.store.is_forgotten(&from))
+                || (st.store.get(&from).is_none() && (lan_met || !known(&st))))
         {
             let refuse = match st.codes.iter().find(|c| c.token == t) {
                 _ if !open => Some(meet::REFUSE_CODE_UNKNOWN),

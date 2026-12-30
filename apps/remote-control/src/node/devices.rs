@@ -80,7 +80,7 @@ fn remove_invite(codes: &mut Vec<Issued>, token: [u8; 8]) -> bool {
 }
 
 impl Node {
-    pub(super) fn issue_code(&self) -> Result<String> {
+    pub(super) fn issue_code(&self, assistance: bool) -> Result<String> {
         let (text, own) = {
             let mut st = self.sh.st.lock().unwrap();
             // A code issued while the lobby is closed cannot admit a guest.
@@ -96,6 +96,9 @@ impl Node {
             let code = ConnCode { device: self.sh.me, token, find, addrs: code_addrs(&self.sh.ep()) };
             let text = code.encode();
             log!("issued a connection code ({} addresses, {:?})", code.addrs.len(), code.find);
+            if assistance && let Some(old) = st.assistance.replace(token) {
+                st.codes.retain(|c| c.token != old);
+            }
             let expires = rc_ident::proof::unix_now() + CODE_LIFETIME.as_secs();
             st.codes.push(Issued { token, text: text.clone(), made: Instant::now(), expires, by: None });
             (text, !st.settings.relays.is_empty())

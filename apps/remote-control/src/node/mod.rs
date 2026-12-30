@@ -320,6 +320,8 @@ struct St {
     /// Ephemeral, verified account membership supplied by the embedding Runtime.
     account_peers: BTreeSet<EndpointId>,
     codes: Vec<Issued>,
+    // 仅本次进程有效，不能通过服务交接或已保存设备恢复。
+    assistance: Option<[u8; 8]>,
     batch: Option<crate::batch::ActiveBatch>,
     pending_enrolls: crate::batch::PendingEnrolls,
     /// The confirmation popup is up, for this device.

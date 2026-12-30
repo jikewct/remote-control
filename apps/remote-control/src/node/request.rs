@@ -403,7 +403,13 @@ impl Node {
                 notify = false;
                 self.log_tail(f.get(1).and_then(|n| n.parse().ok()).unwrap_or(200))
             }
-            "code" => self.issue_code(),
+            "code" => self.issue_code(false),
+            "assist-code" => self.issue_code(true),
+            "assist-cancel" => {
+                let mut st = self.sh.st.lock().unwrap();
+                if let Some(token) = st.assistance.take() { st.codes.retain(|c| c.token != token); }
+                Ok(String::new())
+            }
             "batch-code" => (|| -> Result<String> {
                 let ttl_hours: u64 = f
                     .get(1)
