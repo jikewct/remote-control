@@ -1355,6 +1355,13 @@ pub(super) async fn serve_term(sh: Arc<Shared>, conn: Connection) {
                             ).await {
                                 Ok(Some(a)) => a,
                                 Ok(None) => continue,
+                                Err(net::CLOSE_DENIED) => {
+                                    // 新请求未获授权时仅拒绝当前流，不能中断同一连接上的命令或传输。
+                                    let message = net::close_text(net::CLOSE_DENIED);
+                                    let _ = term::write_frame(&mut s2, term::ERROR, message.as_bytes()).await;
+                                    let _ = s2.finish();
+                                    continue;
+                                }
                                 Err(code) => {
                                     conn.close(code.into(), b"terminal access refused");
                                     break;
