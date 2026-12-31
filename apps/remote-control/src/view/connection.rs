@@ -445,7 +445,11 @@ pub(super) fn run_inner(a: &ViewArgs) -> Result<()> {
     { run_core(a) }
 }
 
+// 负责从启动到首次 QUIC 建连，并发出桌面 Hello。后续等待主机响应、切换线路和断线重连
+// 都由 run_connected 管理，直到窗口退出才返回这里释放拨号资源。
 fn run_core(a: &ViewArgs, #[cfg(windows)] input: Option<(crate::lobby::ViewerSource, Instant, EarlyWindow, EarlyDial)>) -> Result<()> {
+    // Windows 大厅可能已在点击时启动窗口、渲染和拨号。保留一份 rt_source 维持运行时借用，
+    // 这样后面可以单独释放 source。独立启动时则由本函数持有运行时并从此刻开始计时。
     #[cfg(windows)]
     let (rt_source, owned_rt, source, t_start, mut early, early_dial) = match input {
         Some((source, click, early, dial)) => (Some(source.clone()), None, Some(source), click, Some(early), Some(dial)),
@@ -468,6 +472,8 @@ fn run_core(a: &ViewArgs, #[cfg(windows)] input: Option<(crate::lobby::ViewerSou
     let t_start = Instant::now();
     crate::term::set_session(a.id, &a.name.clone().unwrap_or_else(|| a.id.fmt_short().to_string()));
     emit_event(ViewEvent::Connecting);
+    // from_lobby 表示可以通过大厅获取拨号信息，in_process 表示直接持有进程内的 ViewerSource。
+    // 通过标准输入传入凭据时也属于前者，但仍需在本地读取会话密钥和证明。
     #[cfg(windows)]
     let from_lobby = source.is_some() || a.proof_stdin;
     #[cfg(not(windows))]
@@ -487,6 +493,8 @@ fn run_core(a: &ViewArgs, #[cfg(windows)] input: Option<(crate::lobby::ViewerSou
     let issuer = None;
     let auth_ready = Instant::now();
     log!("viewer startup: session credentials ready at {} ms", t_start.elapsed().as_millis());
+    // 分离窗口接收主窗口传来的状态并绑定指定屏幕。主窗口保存 DetachSpec，
+    // 供后续创建分离窗口时沿用设备、线路、权限和大厅签发者信息。
     if a.popout_pipe { crate::popout_link::start_reader()?; }
     window::set_parent(a.parent.unwrap_or(0));
     if let Some(display) = a.display.clone() {
@@ -518,10 +526,13 @@ fn run_core(a: &ViewArgs, #[cfg(windows)] input: Option<(crate::lobby::ViewerSou
         if a.display.is_none() { crate::audio::config::start(&id); }
     }
     crate::quality::follow_shared(id.clone());
+    // 拨号前先准备首次 Hello 的画质和显示配置。只有主窗口负责恢复设备的虚拟屏幕列表。
     let primary = a.display.is_none();
     let hello_quality = crate::quality::choice().quality(crate::quality::screen());
     let hello_display = hello_vdisplay(&id, a.view_only, false);
     let restore = if primary { crate::quality::restore_vdisplays(&id, a.view_only) } else { Vec::new() };
+    // 让解码能力探测与网络连接并行。已有早期窗口时由它的渲染线程提供结果，
+    // 独立启动时另起探测线程，Windows 还会并行预编译着色器。
     // Whether HEVC (and its 4:4:4) decodes here, found out while connecting.
     #[cfg(windows)]
     enum HevcStartup {
@@ -543,6 +554,9 @@ fn run_core(a: &ViewArgs, #[cfg(windows)] input: Option<(crate::lobby::ViewerSou
         let _ = CAN_HEVC444;
         render::hevc_caps()
     }));
+    // 两种启动路径都交出同一组拨号状态。Link 保存候选地址和策略，lease 管理本次使用的端点，
+    // init_addrs 保留首轮直连地址，便于重试时识别新地址。已有拨号任务时直接接收它的结果。
+    // while_open 使同步等待可以响应窗口关闭，拨号本身的成败则保存在 first 中。
     #[cfg(windows)]
     let (mut link, mut lease, mut relay_only, init_addrs, dial_start, mut first, mut funnel) = if let Some(mut ed) = early_dial {
         drop(source);
@@ -570,6 +584,8 @@ fn run_core(a: &ViewArgs, #[cfg(windows)] input: Option<(crate::lobby::ViewerSou
         let (first, funnel) = rt.block_on(while_open(None, dial_link(&ep, &mut link, relay_only, first_limit)))?;
         (link, lease, relay_only, init_parts.0, dial_start, first, funnel)
     };
+    // 非 Windows 直接创建端点并首拨。只有沿用已保存的中转偏好且不在测试中转时，
+    // 才缩短首拨等待时间，为失败后切回自动线路留出时间。
     #[cfg(not(windows))]
     let (mut link, mut lease, mut relay_only, init_addrs, dial_start, mut first, mut funnel) = {
         let mut link = Link::new(a, secret, proof, from_lobby, None)?;
@@ -591,10 +607,13 @@ fn run_core(a: &ViewArgs, #[cfg(windows)] input: Option<(crate::lobby::ViewerSou
         let (first, funnel) = rt.block_on(while_open(None, dial_link(&ep, &mut link, relay_only, first_limit)))?;
         (link, lease, relay_only, init_parts.0, dial_start, first, funnel)
     };
+    // 把首拨之后的处理放进闭包，使内部的 ? 可以提前返回错误，再由闭包外统一清理 lease。
     let r = (|| -> Result<()> {
     let mut ep = lease.endpoint.clone();
     let mut retried = false;
 
+    // 首拨失败后最多选一种恢复方式。保存的中转偏好可以回退到自动线路，
+    // 显式指定只走中转或正在测试中转时不回退。自动线路的大厅连接则尝试刷新候选地址。
     if relay_only && !a.relay_only && !link.testing_relay() && !matches!(first, net::DialResult::Connected(_)) {
         log!("no connection through the relay in {} s: 自动 instead", RELAY_TRY.as_secs());
         rt.block_on(lease.close_owned());
@@ -611,6 +630,7 @@ fn run_core(a: &ViewArgs, #[cfg(windows)] input: Option<(crate::lobby::ViewerSou
         retried = true;
         log!("initial dial did not connect; refreshing candidates from local node and retrying once");
         (first, funnel) = rt.block_on(while_open(None, async {
+            // 先清掉端点记住的旧 IP 路径。刷新会合并候选地址，只有中转配置变化才需要重建端点。
             ep.clear_ip_addrs(link.id).await;
             if refresh_link_from_node(&mut link).await? {
                 lease.close_owned().await;
@@ -627,6 +647,8 @@ fn run_core(a: &ViewArgs, #[cfg(windows)] input: Option<(crate::lobby::ViewerSou
             } else {
                 prune_replaced_wan(&mut link.addrs, &tried_addrs);
             }
+            // 有新的物理局域网地址就立即尝试直连。否则若有中转，先短暂等待端点上线，
+            // 即使等待超时也继续拨号。
             let has_fresh_physical_lan = link.addrs.iter().any(|a| {
                 a.port() != 0
                     && !tried_addrs.contains(a)
@@ -642,6 +664,7 @@ fn run_core(a: &ViewArgs, #[cfg(windows)] input: Option<(crate::lobby::ViewerSou
         "连不上对方：没有回应（对方没开机、没联网、睡着了，或者找不到通路）",
         "Cannot connect: no response (remote PC is off, offline, asleep, or unreachable)",
     );
+    // 把底层握手超时和外层拨号超时统一显示为无回应，其他错误保留具体原因。
     let connected = match first {
         net::DialResult::Connected(conn) => Ok(conn),
         // The handshake gave up: quinn's idle timeout.
@@ -650,6 +673,7 @@ fn run_core(a: &ViewArgs, #[cfg(windows)] input: Option<(crate::lobby::ViewerSou
         net::DialResult::TimedOut => Err(anyhow!(no_answer)),
     };
     connected.and_then(|conn| {
+        // dial_ms 从首拨开始算，包含中途的恢复耗时。路径、RTT 和 funnel 取最终成功的那次拨号。
         let connected_at = Instant::now();
         let dial_ms = connected_at.duration_since(dial_start).as_millis() as u64;
         let (init_path, _, init_rtt_ms) = net::selected_path(&conn);
@@ -664,6 +688,8 @@ fn run_core(a: &ViewArgs, #[cfg(windows)] input: Option<(crate::lobby::ViewerSou
             funnel,
             retried,
         };
+        // 连接建立后才等待 Hello 所需的解码能力。已明确禁用 HEVC 时可以直接声明能力为零，
+        // 把尚未完成的 GPU 选择交给渲染端，避免阻塞握手。
         #[cfg(windows)]
         let (hevc_res, initial_gpu) = match hevc {
             HevcStartup::Early => {
@@ -689,6 +715,7 @@ fn run_core(a: &ViewArgs, #[cfg(windows)] input: Option<(crate::lobby::ViewerSou
             Ok(res) => res,
             Err(_) => Ok(0),
         };
+        // 探测失败只回退到 H.264。其余能力按只读权限、主窗口或分离窗口角色分别声明。
         let caps = match hevc_res {
             Ok(caps) => caps,
             Err(e) => {
@@ -711,6 +738,8 @@ fn run_core(a: &ViewArgs, #[cfg(windows)] input: Option<(crate::lobby::ViewerSou
         };
         let (_, mut initial_caps) = watch::channel(caps);
         let hello = desktop_hello(&mut initial_caps, link.proof(), hello_quality, hello_display, restore);
+        // 这里只等待控制流打开和请求写入。first_stream 连同可能的发送错误一起交给 run_connected，
+        // 由它结合主机关闭原因判断是否需要在服务交接后重新握手。
         let first_stream = rt.block_on(while_open(Some(&conn), super::session::send_hello(&conn, hello, primary)))?;
         log!("viewer startup: QUIC connected in {dial_ms} ms via {} (rtt {}), funnel: [{}]",
             net::path_label(init_path), format_rtt_log(init_path, init_rtt_ms), format_dial_funnel(&initial_dial.funnel, retried));
@@ -731,6 +760,7 @@ fn run_core(a: &ViewArgs, #[cfg(windows)] input: Option<(crate::lobby::ViewerSou
         )
     })
     })();
+    // 会话中途可能换过端点。run_connected 退出时处理当时的活动端点，这里收尾首拨阶段的租约。
     rt.block_on(lease.close_owned());
     r
 }

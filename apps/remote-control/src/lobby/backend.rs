@@ -1209,6 +1209,7 @@ impl Sh {
         };
         #[cfg(not(win_mac_desktop))]
         let opts = node::Options {
+            show_command_bar: false,
             key: self.key.clone(),
             service: false,
             allow: Vec::new(),

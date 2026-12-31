@@ -22,6 +22,7 @@ pub struct HostArgs {
 #[cfg(linux_desktop)]
 pub async fn start(key: Option<PathBuf>, allow: Vec<EndpointId>, lan: bool) -> Result<node::Node> {
     node::start_local(node::Options {
+        show_command_bar: false,
         key: key.unwrap_or_else(net::default_key_path),
         service: false,
         allow,
@@ -32,6 +33,7 @@ pub async fn start(key: Option<PathBuf>, allow: Vec<EndpointId>, lan: bool) -> R
 pub fn run(args: HostArgs) -> Result<()> {
     goaway::install(false);
     let opts = node::Options {
+        show_command_bar: false,
         key: args.key.unwrap_or_else(net::default_key_path),
         service: false,
         allow: args.allow,

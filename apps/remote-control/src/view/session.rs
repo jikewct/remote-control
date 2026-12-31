@@ -1,18 +1,15 @@
-use super::*;
-#[cfg(target_os = "macos")]
-use crate::audio::wasapi::PlaybackSignal;
-#[cfg(not(target_os = "macos"))]
-use crate::audio::PlayerSignal as PlaybackSignal;
-use rc_viewer::control::{MousePacer, terminal_close_code};
-use rc_viewer::session::{CloseAction, Rejoin as CoreRejoin, RejoinAttempts, REJOIN_FOR, classify_close};
 use super::connection::{RELAY_TRY, Route};
-use super::control::{
-    coalesce_ctrl, drain_stale_inputs_for_reconnect, encode_stamped_batch, spawn_ctrl_read,
-    spawn_watchdog,
-};
+use super::control::{coalesce_ctrl, drain_stale_inputs_for_reconnect, encode_stamped_batch, spawn_ctrl_read, spawn_watchdog};
 #[cfg(windows)]
 use super::decode::render_loop;
 use super::stats::{script_loop, stats_loop};
+use super::*;
+#[cfg(not(target_os = "macos"))]
+use crate::audio::PlayerSignal as PlaybackSignal;
+#[cfg(target_os = "macos")]
+use crate::audio::wasapi::PlaybackSignal;
+use rc_viewer::control::{MousePacer, terminal_close_code};
+use rc_viewer::session::{CloseAction, REJOIN_FOR, Rejoin as CoreRejoin, RejoinAttempts, classify_close};
 
 /// Only the active writer publishes its reader's negotiated mask.
 fn set_lock_keys_supported(supported: u8) {
@@ -32,8 +29,8 @@ async fn check_terminal_refusal(conn: &Connection) -> Option<ConnectionError> {
     if conn.close_reason().is_none() {
         let _ = tokio::time::timeout(Duration::from_millis(300), conn.closed()).await;
     }
-    conn.close_reason().filter(|reason| matches!(classify_close(Some(reason)),
-        CloseAction::LayoutBusy | CloseAction::PrivacyRebind | CloseAction::End(Some(1..))))
+    conn.close_reason()
+        .filter(|reason| matches!(classify_close(Some(reason)), CloseAction::LayoutBusy | CloseAction::PrivacyRebind | CloseAction::End(Some(1..))))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -42,15 +39,9 @@ enum ReconnectRefusal {
     NotifyAndClose(String),
 }
 
-fn reconnect_refusal_action(
-    detached: bool,
-    reason: &ConnectionError,
-    privacy_err: Option<&str>,
-) -> ReconnectRefusal {
-    let why = refusal(reason.clone(), privacy_err)
-        .unwrap_or_else(|| tr("对方结束了会话", "Session ended by remote PC").to_owned());
-    if detached && (terminal_close_code(reason) == Some(crate::proto::CLOSE_DISPLAY_UNAVAILABLE)
-        || private_capture_failure(reason).is_some()) {
+fn reconnect_refusal_action(detached: bool, reason: &ConnectionError, privacy_err: Option<&str>) -> ReconnectRefusal {
+    let why = refusal(reason.clone(), privacy_err).unwrap_or_else(|| tr("对方结束了会话", "Session ended by remote PC").to_owned());
+    if detached && (terminal_close_code(reason) == Some(crate::proto::CLOSE_DISPLAY_UNAVAILABLE) || private_capture_failure(reason).is_some()) {
         ReconnectRefusal::CloseImmediately(why)
     } else {
         ReconnectRefusal::NotifyAndClose(why)
@@ -77,14 +68,23 @@ pub(super) fn privacy_rebind(reason: &ConnectionError) -> bool {
 
 // A temporary CCD/driver refusal can settle without the parent roster changing. Retry
 // twice on the identical authorized route; then park until the parent publishes again.
-fn park_refused_scope(reason: &ConnectionError, attempt: u64, bound: &mut u64, retries: &mut (u64,u8)) -> bool {
+fn park_refused_scope(reason: &ConnectionError, attempt: u64, bound: &mut u64, retries: &mut (u64, u8)) -> bool {
     match classify_close(Some(reason)) {
         CloseAction::LayoutBusy => {
-            if retries.0 != attempt { *retries = (attempt, 0); }
-            if retries.1 < 2 { retries.1 += 1; } else { *bound = attempt; }
+            if retries.0 != attempt {
+                *retries = (attempt, 0);
+            }
+            if retries.1 < 2 {
+                retries.1 += 1;
+            } else {
+                *bound = attempt;
+            }
             true
         }
-        CloseAction::PrivacyRebind => { *bound = attempt; true }
+        CloseAction::PrivacyRebind => {
+            *bound = attempt;
+            true
+        }
         CloseAction::End(Some(code)) if code == u64::from(crate::proto::CLOSE_DISPLAY_UNAVAILABLE) => {
             *bound = attempt;
             true
@@ -104,7 +104,10 @@ pub(super) fn rejoin_for(reason: &ConnectionError, silent: bool) -> Option<Rejoi
 
 /// Subclassify only a terminal capture failure, for its local presentation.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum PrivateCaptureFailure { Unavailable, Interrupted }
+enum PrivateCaptureFailure {
+    Unavailable,
+    Interrupted,
+}
 
 impl PrivateCaptureFailure {
     fn text(self) -> &'static str {
@@ -117,12 +120,13 @@ impl PrivateCaptureFailure {
 
 fn private_capture_failure(reason: &ConnectionError) -> Option<PrivateCaptureFailure> {
     match (classify_close(Some(reason)), reason) {
-        (CloseAction::End(Some(code)), ConnectionError::ApplicationClosed(c))
-            if code == u64::from(crate::proto::CLOSE_CAPTURE_FAILED) => match c.reason.as_ref() {
+        (CloseAction::End(Some(code)), ConnectionError::ApplicationClosed(c)) if code == u64::from(crate::proto::CLOSE_CAPTURE_FAILED) => {
+            match c.reason.as_ref() {
                 crate::host::POPOUT_CAPTURE_UNAVAILABLE => Some(PrivateCaptureFailure::Unavailable),
                 crate::host::POPOUT_CAPTURE_INTERRUPTED => Some(PrivateCaptureFailure::Interrupted),
                 _ => None,
-            },
+            }
+        }
         _ => None,
     }
 }
@@ -138,10 +142,15 @@ pub(super) async fn send_hello(conn: &Connection, hello: Msg, primary: bool) -> 
     let send_err = |e| format!("{}: {e:#}", tr("发送连接请求失败", "Failed to send connection request"));
     send.write_all(&hello.encode()).await.map_err(send_err)?;
     let sent = Instant::now();
-    if primary { send.write_all(&Msg::Audio(crate::audio::config::choice()).encode()).await.map_err(send_err)?; }
+    if primary {
+        send.write_all(&Msg::Audio(crate::audio::config::choice()).encode()).await.map_err(send_err)?;
+    }
     Ok((send, recv, sent))
 }
 
+// 接手 run_core 的首次连接和 Hello 发送结果，管理一个查看窗口的整个会话。
+// 窗口、渲染线程和控制写任务跨重连复用。控制读流、视频接收、单向流分发和看门狗
+// 随 QUIC 连接更换。首次握手在当前线程等待，运行中的重连交给后台任务。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_connected(
     rt: &tokio::runtime::Runtime,
@@ -155,6 +164,8 @@ pub(super) fn run_connected(
     #[cfg(windows)] initial_gpu: super::connection::InitialGpu,
     #[cfg(windows)] precompile: Option<std::thread::JoinHandle<()>>,
 ) -> Result<()> {
+    // 只要会话还持有 keep，工作线程就会保持 WLAN 低延迟模式。函数返回时发送端释放，
+    // 接收端随即结束等待，在工作线程上恢复原模式。
     #[cfg(windows)]
     let _wlan_lifetime = {
         let (keep, done) = std::sync::mpsc::channel::<()>();
@@ -174,10 +185,14 @@ pub(super) fn run_connected(
     let (k, addr, rtt) = net::selected_path(&conn);
     log!("connected in {} ms via {} {addr} (rtt {rtt:.0} ms)", initial_dial.t_start.elapsed().as_millis(), net::path_label(k));
 
+    // 早期窗口可能已经产生输入，必须连同原时间基准一起接管队列，才能正确判断事件是否过期。
     #[cfg(windows)]
     let (input_epoch, stamped_tx, mut ctrl_rx, early) = match early {
         Some(e) => (e.epoch, e.tx, e.rx, Some((e.window, e.state, e.render))),
-        None => { let (tx, rx) = mpsc::unbounded_channel(); (Instant::now(), tx, rx, None) }
+        None => {
+            let (tx, rx) = mpsc::unbounded_channel();
+            (Instant::now(), tx, rx, None)
+        }
     };
     #[cfg(not(windows))]
     let input_epoch = Instant::now();
@@ -189,18 +204,22 @@ pub(super) fn run_connected(
     let playback = Arc::new(PlaybackSignal::new()?);
     #[cfg(target_os = "macos")]
     let config_wake = playback.clone();
+    // 画质和音频配置通过 plain_tx 发送普通消息，再由转发任务汇入窗口输入共用的控制队列。
     let (plain_tx, mut plain_rx) = mpsc::unbounded_channel::<Msg>();
     rt.spawn(crate::session_log::task(async move {
         while let Some(m) = plain_rx.recv().await {
             #[cfg(target_os = "macos")]
-            if matches!(m, Msg::Audio(_)) { config_wake.notify(); }
+            if matches!(m, Msg::Audio(_)) {
+                config_wake.notify();
+            }
             if plain_ctrl.send_plain(m).is_err() {
                 break;
             }
         }
     }));
-    let (writer_tx, mut writer_rx) =
-        mpsc::unbounded_channel::<Option<(SendStream, watch::Receiver<u8>, mpsc::UnboundedReceiver<Msg>)>>();
+    // writer_tx 只负责切换写入目标。Some 交付新控制流、锁定键能力和该连接专用的消息队列，
+    // None 解除绑定，发送端全部释放才结束写任务。断线期间共享队列仍可接收设置变更。
+    let (writer_tx, mut writer_rx) = mpsc::unbounded_channel::<Option<(SendStream, watch::Receiver<u8>, mpsc::UnboundedReceiver<Msg>)>>();
     rt.spawn(crate::session_log::task(async move {
         // Coalesce high-polling-rate mouse moves (e.g. 500–1000 Hz gaming mice)
         // to ~125 Hz during continuous motion while sending the first move
@@ -213,6 +232,8 @@ pub(super) fn run_connected(
         let mut carried: Vec<StampedMsg> = Vec::with_capacity(8);
         let mut batch: Vec<StampedMsg> = Vec::with_capacity(16);
         let mut wire: Vec<u8> = Vec::with_capacity(256);
+        // 多个分支同时就绪时按顺序处理，先切换连接，再处理能力和连接专属消息，最后处理窗口输入。
+        // carried 暂存断线时保留的设置，batch 和 wire 分别复用消息批次与编码缓冲区。
         loop {
             tokio::select! {
                 biased;
@@ -345,6 +366,8 @@ pub(super) fn run_connected(
         set_lock_keys_supported(0);
     }));
 
+    // 渲染端可以更新解码能力。运行中的连接据此请求切换编码，下一次 Hello 也读取最新值。
+    // Shared 让窗口和后台任务能找到当前连接及端点，重连后两者都可能与首次拨号不同。
     let (caps, mut hello_caps) = watch::channel(caps);
     #[cfg(windows)]
     if let Some(spec) = local().spec.get() {
@@ -356,7 +379,9 @@ pub(super) fn run_connected(
                 let (w, h) = size.split_once('x')?;
                 Some((w.parse().ok()?, h.parse().ok()?))
             })
-        } else { None },
+        } else {
+            None
+        },
         ctrl: ctrl_tx.clone(),
         caps,
         active_conn: Mutex::new(conn.clone()),
@@ -383,6 +408,7 @@ pub(super) fn run_connected(
         rx_events: Mutex::default(),
     });
     let id = a.id.to_string();
+    // 线路选择单独交给重连任务处理。画质和音频配置通过控制流发送，只有主窗口接管音频。
     crate::quality::line_used(route.relay_only, !a.relay_only);
     let (line_tx, mut line_rx) = mpsc::unbounded_channel::<bool>();
     if !route.link.own().is_empty() {
@@ -397,7 +423,11 @@ pub(super) fn run_connected(
     let (audio_tx, audio_rx) = mpsc::channel::<bytes::Bytes>(crate::uni_demux::AUDIO_PACKETS);
     let mut audio_rx = Some(audio_rx);
     struct StopPlayback(Arc<PlaybackSignal>);
-    impl Drop for StopPlayback { fn drop(&mut self) { self.0.request_stop(); } }
+    impl Drop for StopPlayback {
+        fn drop(&mut self) {
+            self.0.request_stop();
+        }
+    }
     let mut audio_stop = None;
     let mut audio = None;
     let mut clipboard = None;
@@ -412,6 +442,8 @@ pub(super) fn run_connected(
     // with one, after the host's user answered (30 s at most). A host that
     // says why no picture can come (locked, no display) gets the window at
     // once, at a size of its own until the picture comes.
+    // 首次握手循环返回画面参数和这一轮的接收任务句柄，供后面的窗口初始化和重连任务使用。
+    // 只有主机交接服务时才在这里重新拨号，多次交接共用同一个截止时间。
     let mut first_stream = Some(first_stream);
     let mut handoff_deadline: Option<Instant> = None;
     let mut bound_scope = crate::popout_link::revision();
@@ -425,23 +457,33 @@ pub(super) fn run_connected(
             window::reset_vdisplay_memory();
             window::reset_session_monitor_dpi();
         }
+        // 首次直接消费 run_core 传入的结果，包括发送失败的情况。交接后原流已失效，
+        // 必须使用新连接和当前配置重新发送 Hello。
         let opened = match first_stream.take() {
             Some(first) => first,
             None => {
                 let choice = crate::quality::choice();
                 let restore = if primary { crate::quality::restore_vdisplays(&id, a.view_only) } else { Vec::new() };
-                let hello = desktop_hello(&mut hello_caps, route.link.proof(), choice.quality(init_screen), hello_vdisplay(&id, a.view_only, true), restore);
+                let hello =
+                    desktop_hello(&mut hello_caps, route.link.proof(), choice.quality(init_screen), hello_vdisplay(&id, a.view_only, true), restore);
                 rt.block_on(while_open(Some(&conn), send_hello(&conn, hello, primary)))?
             }
         };
         let streams = match opened {
-            Ok((send, recv, sent)) => { let _ = sh.startup.hello.set(sent); Some((send, recv)) }
-            Err(e) => { open_err = Some(e); None }
+            Ok((send, recv, sent)) => {
+                let _ = sh.startup.hello.set(sent);
+                Some((send, recv))
+            }
+            Err(e) => {
+                open_err = Some(e);
+                None
+            }
         };
 
         let mut got: Option<(u32, u32, String, AbortHandle, tokio::task::JoinHandle<()>, AbortHandle)> = None;
         if let Some((send, recv)) = streams {
             // Hello is on the wire. Neither OLE nor the playback worker is on its critical path.
+            // audio_rx 只取一次，避免首次握手重试时重复启动播放器和剪贴板服务。
             if primary && let Some(rx) = audio_rx.take() {
                 #[cfg(target_os = "macos")]
                 let signal = playback.clone();
@@ -449,16 +491,17 @@ pub(super) fn run_connected(
                 let signal = Arc::new(PlaybackSignal::new()?);
                 audio_stop = Some(StopPlayback(signal.clone()));
                 let playing = signal.clone();
-                audio = Some((signal, rt.spawn_blocking(crate::session_log::worker(move ||
-                    crate::audio::wasapi::Player::run_with_reset(rx, playing)))));
-                clipboard = crate::clipsync::ViewerClipboard::start(rt.handle().clone())
-                    .map_err(|e| log!("clipboard sharing off: {e:#}")).ok();
+                audio =
+                    Some((signal, rt.spawn_blocking(crate::session_log::worker(move || crate::audio::wasapi::Player::run_with_reset(rx, playing)))));
+                clipboard = crate::clipsync::ViewerClipboard::start(rt.handle().clone()).map_err(|e| log!("clipboard sharing off: {e:#}")).ok();
             }
             sh.hint.store(crate::proto::HINT_NONE, Ordering::SeqCst);
             window::set_no_display(false);
             sh.waiting.store(false, Ordering::SeqCst);
             window::set_privacy_screen(false, String::new(), true, false);
             window::set_remote_lock_state(false, false);
+            // 每轮创建独立通道。控制读任务通过 info_tx 报告画面参数，单向流分发任务把接收事件
+            // 交给视频任务。视频任务的关键帧请求走 conn_ctrl_tx，随本轮连接一起失效。
             let (info_tx, mut info_rx) = mpsc::unbounded_channel::<(u32, u32, String)>();
             let (rx_ev_tx, rx_ev_rx) = mpsc::unbounded_channel();
             *sh.rx_events.lock().unwrap() = Some(rx_ev_tx.clone());
@@ -471,13 +514,24 @@ pub(super) fn run_connected(
                     Some(rx_ev_tx),
                 )))
                 .abort_handle();
-            let (r_handle, lock_keys, dpi) = spawn_ctrl_read(rt.handle(), sh.clone(), frames.clone(), recv, clip.clone(), info_tx, route.public_pause_route(&conn), !a.view_only);
+            let (r_handle, lock_keys, dpi) =
+                spawn_ctrl_read(rt.handle(), sh.clone(), frames.clone(), recv, clip.clone(), info_tx, route.public_pause_route(&conn), !a.view_only);
             if let Some((lan_ep, lan_conn)) = route.lan_upgrade_route(&conn) {
                 rt.spawn(crate::session_log::task(connection::watch_lan_upgrade(lan_ep, lan_conn)));
             }
             let (conn_ctrl_tx, conn_ctrl_rx) = mpsc::unbounded_channel::<Msg>();
-            let v_handle = rt
-                .spawn(crate::session_log::task(video_rx::run(conn.clone(), frames.clone(), first_video.received.clone(), conn_ctrl_tx, Some(rx_ev_rx), counters.clone(), make_sim(a), primary.then(|| audio_tx.clone()))));
+            let v_handle = rt.spawn(crate::session_log::task(video_rx::run(
+                conn.clone(),
+                frames.clone(),
+                first_video.received.clone(),
+                conn_ctrl_tx,
+                Some(rx_ev_rx),
+                counters.clone(),
+                make_sim(a),
+                primary.then(|| audio_tx.clone()),
+            )));
+            // 这里等的是画面参数，首帧是否到达由后续看门狗跟踪。暂停或阻塞提示允许先用占位尺寸显示窗口。
+            // 普通等待上限为 18 秒，等待主机用户确认时从同一起点算起放宽到 55 秒。
             let asked = Instant::now();
             let res = rt.block_on(while_open(Some(&conn), async {
                 loop {
@@ -514,23 +568,27 @@ pub(super) fn run_connected(
                     }
                 }
             }))?;
+            // 握手就绪后才把控制写流和剪贴板绑定到此连接。失败则撤销本轮接收任务，
+            // 保留隐私模式错误，稍后结合主机关闭原因给出提示。
             match res {
                 Ok((w, h, enc)) => {
-                    if let (Some(clipboard), Some(clip)) = (&clipboard, clip) { clipboard.bind(&conn, plain_tx.clone(), clip); }
+                    if let (Some(clipboard), Some(clip)) = (&clipboard, clip) {
+                        clipboard.bind(&conn, plain_tx.clone(), clip);
+                    }
                     *sh.active_conn.lock().unwrap() = conn.clone();
                     *sh.last_heard.lock().unwrap() = Instant::now();
                     let _ = writer_tx.send(Some((send, lock_keys, conn_ctrl_rx)));
                     dpi.lock().unwrap().connected(&sh.ctrl, sh.hint.load(Ordering::Acquire));
                     if window::privacy_allowed() && !window::detached() {
-                        let _ = sh.ctrl.send(Msg::SetLockOnDisconnect {
-                            on: crate::quality::lock_on_disconnect(),
-                        });
+                        let _ = sh.ctrl.send(Msg::SetLockOnDisconnect { on: crate::quality::lock_on_disconnect() });
                     }
                     window::game_mouse::connected(true);
                     got = Some((w, h, enc, r_handle, v_handle, u_handle));
                 }
                 Err(fallback_why) => {
-                    if let Some(clipboard) = &clipboard { clipboard.disconnect(); }
+                    if let Some(clipboard) = &clipboard {
+                        clipboard.disconnect();
+                    }
                     r_handle.abort();
                     v_handle.abort();
                     u_handle.abort();
@@ -554,6 +612,8 @@ pub(super) fn run_connected(
             break (w, h, enc, r_h, v_h, u_h, first_video);
         }
 
+        // 先检查主机是否正在交接服务，避免把交接时的控制流关闭误报为连接失败。
+        // 重拨成功后回到外层重新握手，其余关闭原因优先采用主机明确给出的拒绝信息。
         if is_handoff_close(&conn) {
             let dl = *handoff_deadline.get_or_insert_with(|| Instant::now() + Duration::from_secs(45));
             log!("host is handing off during initial connect; retrying...");
@@ -564,7 +624,10 @@ pub(super) fn run_connected(
                         return Err(anyhow!("{}", close_text(net::CLOSE_HANDOFF)));
                     }
                     tokio::time::sleep(Duration::from_secs(1).min(dl - now)).await;
-                    if let Err(e) = route.refresh_from_node().await { log!("refresh route: {e:#}"); continue; }
+                    if let Err(e) = route.refresh_from_node().await {
+                        log!("refresh route: {e:#}");
+                        continue;
+                    }
                     *sh.active_ep.lock().unwrap() = route.lease.clone();
                     match route.dial(Duration::from_secs(5)).await {
                         net::DialResult::Connected(c) => return Ok(c),
@@ -579,17 +642,23 @@ pub(super) fn run_connected(
         if a.private_display && closed.as_ref().and_then(private_capture_failure) == Some(PrivateCaptureFailure::Unavailable) {
             println!("@popout-capture-failed {}", std::process::id());
         }
-        bail!("{}", closed.and_then(|r| refusal(r, privacy_error.as_deref()))
-            .or(open_err).unwrap_or_else(|| tr("连接失败", "Connection failed").into()));
+        bail!(
+            "{}",
+            closed.and_then(|r| refusal(r, privacy_error.as_deref())).or(open_err).unwrap_or_else(|| tr("连接失败", "Connection failed").into())
+        );
     };
 
     log!("stream {sw}x{sh_}, host encoder {encoder}");
     sh.paused.report_connected(status);
     let title = a.name.clone().unwrap_or_else(|| a.id.fmt_short().to_string());
+    // Windows 早期窗口已持有输入状态和渲染资源，直接显示并复用。空编码器名称表示
+    // 当前只有占位尺寸，尚未收到真实的视频参数。
     #[cfg(windows)]
     let (wstate, hwnd, early_render, viewer) = if let Some((view, state, render)) = early {
         view.ready()?;
-        if !encoder.is_empty() { window::set_stream((sw, sh_)); }
+        if !encoder.is_empty() {
+            window::set_stream((sw, sh_));
+        }
         view.reveal();
         (state, view.picture(), Some(render), Some(view))
     } else {
@@ -604,8 +673,12 @@ pub(super) fn run_connected(
     let hwnd = window::create(wstate.clone(), &title, window::initial_client_size((sw, sh_)))?;
     if primary && !a.view_only {
         #[cfg(windows)]
-        let gamepad = crate::gamepad::GamepadViewer::start_with_window(ctrl_tx.clone(), wstate.focused.clone(),
-            sh.gamepad_ready.clone(), window::bound_handle().expect("viewer window"));
+        let gamepad = crate::gamepad::GamepadViewer::start_with_window(
+            ctrl_tx.clone(),
+            wstate.focused.clone(),
+            sh.gamepad_ready.clone(),
+            window::bound_handle().expect("viewer window"),
+        );
         #[cfg(not(windows))]
         let gamepad = crate::gamepad::GamepadViewer::start(ctrl_tx.clone(), wstate.focused.clone(), sh.gamepad_ready.clone());
         *sh.gamepad.lock().unwrap() = Some(Arc::new(gamepad));
@@ -622,15 +695,21 @@ pub(super) fn run_connected(
         window::set_cursor_wake(Arc::new(move || frames_wake.wake()));
     }
 
+    // 已有渲染线程时只需接入共享状态和帧队列。其余情况在独立线程创建渲染循环。
     let cold_render = || -> Result<std::thread::JoinHandle<()>> {
         let (sh, frames) = (sh.clone(), frames.clone());
-        std::thread::Builder::new().name("render".into()).spawn(crate::session_log::worker(move || {
-            #[cfg(windows)]
-            let r = render_loop(&sh, frames, HWND(hwnd_raw as *mut _), initial_gpu, precompile.expect("standalone shader worker"));
-            #[cfg(not(windows))]
-            let r = render::render_loop(&sh, frames, hwnd);
-            if let Err(e) = r { render_error(&sh, e); }
-        })).map_err(Into::into)
+        std::thread::Builder::new()
+            .name("render".into())
+            .spawn(crate::session_log::worker(move || {
+                #[cfg(windows)]
+                let r = render_loop(&sh, frames, HWND(hwnd_raw as *mut _), initial_gpu, precompile.expect("standalone shader worker"));
+                #[cfg(not(windows))]
+                let r = render::render_loop(&sh, frames, hwnd);
+                if let Err(e) = r {
+                    render_error(&sh, e);
+                }
+            }))
+            .map_err(Into::into)
     };
     #[cfg(windows)]
     let render = if let Some(early) = early_render { early.attach(sh.clone(), frames.clone())? } else { cold_render()? };
@@ -657,6 +736,8 @@ pub(super) fn run_connected(
             }
         }));
     }
+    // 后台任务接管当前连接和接收任务句柄。外层循环监听连接关闭、解码能力变化和用户切换线路，
+    // 内层循环负责重拨和握手。编码变化可以在当前控制流上处理，无需重新拨号。
     {
         let (sh, wstate, clipboard, plain_tx, writer_tx, frames, counters, audio_tx, audio_reset) = (
             sh.clone(),
@@ -693,10 +774,14 @@ pub(super) fn run_connected(
                 };
                 let handoff_wait = switch_to.is_err();
                 let mut rejoin: Option<Rejoin> = None;
+                // 主动切线时先停止旧连接的任务并解绑写流。如果无法建立目标线路的端点，尝试恢复原线路。
+                // 被动断开时则先判断是否允许重连，避免用户关闭窗口后又发起拨号。
                 match switch_to {
                     Ok(want) if want == route.relay_only => continue,
                     Ok(want) => {
-                        if let Some(clipboard) = &clipboard { clipboard.disconnect(); }
+                        if let Some(clipboard) = &clipboard {
+                            clipboard.disconnect();
+                        }
                         window::game_mouse::connected(false);
                         window::set_remote_lock_state(false, false);
                         log!("route: {}; connecting again", if want { "relay only" } else { "auto" });
@@ -706,12 +791,7 @@ pub(super) fn run_connected(
                         clear_private_popout();
                         sh.reconnecting.store(true, Ordering::SeqCst);
                         sh.paused.begin_reconnect(status);
-                        crate::toolbar::update(
-                            crate::toolbar::Tone::Fair,
-                            tr("正在切换线路…", "Switching route…").into(),
-                            vec![],
-                            true,
-                        );
+                        crate::toolbar::update(crate::toolbar::Tone::Fair, tr("正在切换线路…", "Switching route…").into(), vec![], true);
                         read_handle.abort();
                         video_handle.abort();
                         uni_handle.abort();
@@ -735,14 +815,20 @@ pub(super) fn run_connected(
                         *sh.active_ep.lock().unwrap() = route.lease.clone();
                     }
                     Err(reason) => {
-                        if let Some(clipboard) = &clipboard { clipboard.disconnect(); }
+                        if let Some(clipboard) = &clipboard {
+                            clipboard.disconnect();
+                        }
                         window::game_mouse::connected(false);
                         window::set_remote_lock_state(false, false);
                         let silent = sh.silent.load(Ordering::SeqCst);
                         let leaving = sh.quit.load(Ordering::Relaxed) || wstate.closed.load(Ordering::Relaxed);
-                        let why = if leaving { None } else if paired_child && privacy_rebind(&reason) {
+                        let why = if leaving {
+                            None
+                        } else if paired_child && privacy_rebind(&reason) {
                             Some(Rejoin::Privacy)
-                        } else { rejoin_for(&reason, silent) };
+                        } else {
+                            rejoin_for(&reason, silent)
+                        };
                         let Some(why_rejoin) = why else {
                             if window::detached()
                                 && (terminal_close_code(&reason) == Some(crate::proto::CLOSE_DISPLAY_UNAVAILABLE)
@@ -796,6 +882,8 @@ pub(super) fn run_connected(
                     }
                 }
 
+                // 隐私模式下，分离窗口必须重新取得指定屏幕的授权。先等旧视频任务完全退出再清空帧队列，
+                // 防止旧任务在清空后又写入上一块屏幕的画面。
                 let rescope = rejoin == Some(Rejoin::Privacy);
                 if rescope {
                     // Close the old producer completely before discarding any old queued video.
@@ -818,11 +906,20 @@ pub(super) fn run_connected(
                     if sh.quit.load(Ordering::Relaxed) || wstate.closed.load(Ordering::Relaxed) {
                         return;
                     }
+                    // 普通重连受 REJOIN_FOR 限制。重新授权时等待主窗口为固定屏幕提供新版本的授权，
+                    // 主窗口断开后保留暂停窗口并结束重连任务。
                     let now = Instant::now();
-                    if !rescope && now >= deadline { break; }
+                    if !rescope && now >= deadline {
+                        break;
+                    }
                     if rescope {
                         if crate::popout_link::ended() {
-                            crate::toolbar::update(crate::toolbar::Tone::Fair, tr("主窗口已断开，此窗口已暂停", "Parent disconnected; this window is paused").into(), vec![], true);
+                            crate::toolbar::update(
+                                crate::toolbar::Tone::Fair,
+                                tr("主窗口已断开，此窗口已暂停", "Parent disconnected; this window is paused").into(),
+                                vec![],
+                                true,
+                            );
                             return;
                         }
                         let pin = window::pinned_display().unwrap_or_default();
@@ -852,18 +949,26 @@ pub(super) fn run_connected(
                     // connection (then 0.5, 1, 2 s apart); the host handing
                     // off needs a moment first.
                     let wait = match &mut attempts {
-                        Some(attempts) => match attempts.next_delay(now) { Some(d) => d, None => break },
+                        Some(attempts) => match attempts.next_delay(now) {
+                            Some(d) => d,
+                            None => break,
+                        },
                         None if first_attempt => Duration::ZERO,
                         None if rescope => Duration::from_secs(1),
                         None => Duration::from_secs(1).min(deadline.saturating_duration_since(now)),
                     };
-                    if !wait.is_zero() { tokio::time::sleep(wait).await; }
+                    if !wait.is_zero() {
+                        tokio::time::sleep(wait).await;
+                    }
                     first_attempt = false;
                     if sh.quit.load(Ordering::Relaxed) || wstate.closed.load(Ordering::Relaxed) {
                         return;
                     }
 
-                    if let Err(e) = route.refresh_from_node().await { log!("refresh route: {e:#}"); continue; }
+                    if let Err(e) = route.refresh_from_node().await {
+                        log!("refresh route: {e:#}");
+                        continue;
+                    }
                     *sh.active_ep.lock().unwrap() = route.lease.clone();
                     if sh.quit.load(Ordering::Relaxed) || wstate.closed.load(Ordering::Relaxed) {
                         return;
@@ -894,12 +999,16 @@ pub(super) fn run_connected(
                             break;
                         }
                     }
+                    // QUIC 建连只是第一步，还要重新打开控制流并发送当前配置。打开或写入失败时检查主机
+                    // 是否明确拒绝连接，避免反复重试。分离窗口的授权问题可转为等待下一版本。
                     let (mut new_send, new_recv) = match tokio::time::timeout(Duration::from_secs(5), new_conn.open_bi()).await {
                         Ok(Ok(s)) => s,
                         Ok(Err(e)) => {
                             log!("reconnect open_bi failed: {e:#}");
                             if let Some(reason) = check_terminal_refusal(&new_conn).await {
-                                if rescope && park_refused_scope(&reason, attempt_scope, &mut bound_scope, &mut layout_retries) { continue; }
+                                if rescope && park_refused_scope(&reason, attempt_scope, &mut bound_scope, &mut layout_retries) {
+                                    continue;
+                                }
                                 terminal_reason = Some(reason);
                                 break;
                             }
@@ -933,7 +1042,9 @@ pub(super) fn run_connected(
                     {
                         log!("reconnect send hello failed: {e:#}");
                         if let Some(reason) = check_terminal_refusal(&new_conn).await {
-                            if rescope && park_refused_scope(&reason, attempt_scope, &mut bound_scope, &mut layout_retries) { continue; }
+                            if rescope && park_refused_scope(&reason, attempt_scope, &mut bound_scope, &mut layout_retries) {
+                                continue;
+                            }
                             terminal_reason = Some(reason);
                             break;
                         }
@@ -946,6 +1057,8 @@ pub(super) fn run_connected(
                     sh.waiting.store(false, Ordering::SeqCst);
                     window::set_privacy_screen(false, String::new(), true, false);
                     window::set_remote_lock_state(false, false);
+                    // 先为候选连接启动接收任务。普通重连可并行接收视频，重新授权时要等到屏幕确认后
+                    // 才调用 start_video，因此用 take 将事件接收端只移交一次。
                     let (info_tx, mut info_rx) = mpsc::unbounded_channel::<(u32, u32, String)>();
                     let (rx_ev_tx, rx_ev_rx) = mpsc::unbounded_channel();
                     let mut rx_ev_rx = Some(rx_ev_rx);
@@ -958,15 +1071,33 @@ pub(super) fn run_connected(
                         Some(rx_ev_tx),
                     )))
                     .abort_handle();
-                    let (new_read, lock_keys, dpi) = spawn_ctrl_read(&rt_handle, sh.clone(), frames.clone(), new_recv, new_clip.clone(), info_tx, route.public_pause_route(&new_conn), !view_only);
+                    let (new_read, lock_keys, dpi) = spawn_ctrl_read(
+                        &rt_handle,
+                        sh.clone(),
+                        frames.clone(),
+                        new_recv,
+                        new_clip.clone(),
+                        info_tx,
+                        route.public_pause_route(&new_conn),
+                        !view_only,
+                    );
                     if let Some((lan_ep, lan_conn)) = route.lan_upgrade_route(&new_conn) {
                         tokio::spawn(crate::session_log::task(connection::watch_lan_upgrade(lan_ep, lan_conn)));
                     }
                     let first_video = rc_viewer::session::FirstVideo::default();
                     let (conn_ctrl_tx, conn_ctrl_rx) = mpsc::unbounded_channel::<Msg>();
-                    let mut start_video = || tokio::spawn(crate::session_log::task(video_rx::run(new_conn.clone(), frames.clone(), first_video.received.clone(), conn_ctrl_tx.clone(),
-                        rx_ev_rx.take(), counters.clone(), (sim_loss > 0.0).then(|| crate::lossim::LossSim::new(sim_loss, sim_burst, now_us() ^ 0x9E37_79B9_7F4A_7C15)),
-                        primary.then(|| audio_tx.clone()))));
+                    let mut start_video = || {
+                        tokio::spawn(crate::session_log::task(video_rx::run(
+                            new_conn.clone(),
+                            frames.clone(),
+                            first_video.received.clone(),
+                            conn_ctrl_tx.clone(),
+                            rx_ev_rx.take(),
+                            counters.clone(),
+                            (sim_loss > 0.0).then(|| crate::lossim::LossSim::new(sim_loss, sim_burst, now_us() ^ 0x9E37_79B9_7F4A_7C15)),
+                            primary.then(|| audio_tx.clone()),
+                        )))
+                    };
                     // In a privacy handoff do not let a candidate produce pixels before the host accepts the exact display.
                     let mut new_video = (!rescope).then(&mut start_video);
                     let info_started = Instant::now();
@@ -974,9 +1105,13 @@ pub(super) fn run_connected(
                     let waiting_deadline = info_started + Duration::from_secs(55);
                     let ready = loop {
                         if sh.quit.load(Ordering::Relaxed) || wstate.closed.load(Ordering::Relaxed) {
-                            if let Some(clipboard) = &clipboard { clipboard.disconnect(); }
+                            if let Some(clipboard) = &clipboard {
+                                clipboard.disconnect();
+                            }
                             new_read.abort();
-                            if let Some(v) = &new_video { v.abort(); }
+                            if let Some(v) = &new_video {
+                                v.abort();
+                            }
                             new_uni.abort();
                             let voluntary = sh.leaving_voluntarily(&wstate);
                             let (code, reason) = viewer_close(voluntary);
@@ -988,11 +1123,7 @@ pub(super) fn run_connected(
                         }
                         // While the host asks its user, allow up to 55s (covering 30s
                         // host confirmation + wake/privacy headroom) before timing out.
-                        let active_deadline = if sh.waiting.load(Ordering::SeqCst) {
-                            waiting_deadline
-                        } else {
-                            info_deadline
-                        };
+                        let active_deadline = if sh.waiting.load(Ordering::SeqCst) { waiting_deadline } else { info_deadline };
                         let rem = active_deadline.saturating_duration_since(Instant::now());
                         if rem.is_zero() {
                             break false;
@@ -1007,10 +1138,15 @@ pub(super) fn run_connected(
                             _ = tokio::time::sleep(rem.min(Duration::from_millis(100))) => {}
                         }
                     };
-                    let scope_current = !rescope || crate::popout_link::next(bound_scope, &window::pinned_display().unwrap_or_default())
-                        .is_some_and(|(v, _)| v == attempt_scope);
+                    // 等待画面参数期间主窗口可能再次更改授权。提交新连接前重新核对版本，
+                    // 若已过期就撤销本轮任务，不能把旧授权对应的画面交给渲染线程。
+                    let scope_current = !rescope
+                        || crate::popout_link::next(bound_scope, &window::pinned_display().unwrap_or_default())
+                            .is_some_and(|(v, _)| v == attempt_scope);
                     if ready && scope_current && new_conn.close_reason().is_none() {
-                        if let (Some(clipboard), Some(clip)) = (&clipboard, new_clip) { clipboard.bind(&new_conn, plain_tx.clone(), clip); }
+                        if let (Some(clipboard), Some(clip)) = (&clipboard, new_clip) {
+                            clipboard.bind(&new_conn, plain_tx.clone(), clip);
+                        }
                         if rescope {
                             bound_scope = attempt_scope;
                             popout_picture_wait(false);
@@ -1020,19 +1156,27 @@ pub(super) fn run_connected(
                         reconnected = Some((new_conn, new_send, new_read, running, new_uni, lock_keys, dpi, first_video, conn_ctrl_rx));
                         break;
                     }
-                    if let Some(clipboard) = &clipboard { clipboard.disconnect(); }
+                    if let Some(clipboard) = &clipboard {
+                        clipboard.disconnect();
+                    }
                     new_read.abort();
-                    if let Some(v) = new_video { v.abort(); let _ = v.await; }
+                    if let Some(v) = new_video {
+                        v.abort();
+                        let _ = v.await;
+                    }
                     new_uni.abort();
                     let _ = writer_tx.send(None);
                     if let Some(reason) = check_terminal_refusal(&new_conn).await {
-                        if rescope && park_refused_scope(&reason, attempt_scope, &mut bound_scope, &mut layout_retries) { continue; }
+                        if rescope && park_refused_scope(&reason, attempt_scope, &mut bound_scope, &mut layout_retries) {
+                            continue;
+                        }
                         terminal_reason = Some(reason);
                         break;
                     }
                     new_conn.close(0u32.into(), b"retry");
                 }
 
+                // 明确拒绝和重试耗尽分别处理，避免用超时提示覆盖主机返回的具体原因。
                 if let Some(reason) = terminal_reason {
                     match reconnect_refusal_action(window::detached(), &reason, window::privacy_error().as_deref()) {
                         ReconnectRefusal::CloseImmediately(why) => {
@@ -1064,16 +1208,18 @@ pub(super) fn run_connected(
                     return;
                 };
 
+                // 新连接已就绪。重置音频播放状态，更新活动连接，绑定写流并同步控制设置，
+                // 然后恢复正常状态，替换看门狗和接收任务句柄，继续监听下一次变化。
                 let (k, addr, rtt) = net::selected_path(&new_conn);
                 log!("reconnected via {} {addr} (rtt {rtt:.0} ms)", net::path_label(k));
-                if let Some(signal) = &audio_reset { signal.request_reset(); }
+                if let Some(signal) = &audio_reset {
+                    signal.request_reset();
+                }
                 *sh.active_conn.lock().unwrap() = new_conn.clone();
                 let _ = writer_tx.send(Some((new_send, lock_keys, conn_ctrl_rx)));
                 dpi.lock().unwrap().connected(&sh.ctrl, sh.hint.load(Ordering::Acquire));
                 if window::privacy_allowed() && !window::detached() {
-                    let _ = sh.ctrl.send(Msg::SetLockOnDisconnect {
-                        on: crate::quality::lock_on_disconnect(),
-                    });
+                    let _ = sh.ctrl.send(Msg::SetLockOnDisconnect { on: crate::quality::lock_on_disconnect() });
                 }
                 window::game_mouse::connected(true);
                 *sh.last_heard.lock().unwrap() = Instant::now();
@@ -1102,11 +1248,20 @@ pub(super) fn run_connected(
         let (sh, frames) = (sh.clone(), frames.clone());
         rt.spawn(crate::session_log::task(async move { script_loop(&sh, &frames, &path).await }));
     }
+    // 当前线程在这里等待窗口关闭。早期窗口已有消息循环，其余窗口由当前线程运行消息循环。
     #[cfg(windows)]
-    if let Some(viewer) = viewer { viewer.wait_closed(); } else { window::run_loop(); }
+    if let Some(viewer) = viewer {
+        viewer.wait_closed();
+    } else {
+        window::run_loop();
+    }
     #[cfg(not(windows))]
     window::run_loop();
-    if let Some(c) = &clipboard { c.disconnect(); }
+    // 先区分用户主动关闭和后台触发的退出，再设置 quit 阻止继续重连。关闭帧队列并通知
+    // 播放器停止后再等待线程退出，同时趁控制流仍可用请求主机释放按键。
+    if let Some(c) = &clipboard {
+        c.disconnect();
+    }
     let voluntary = wstate.closed.load(Ordering::Acquire) && !sh.quit.load(Ordering::Acquire);
     sh.user_exit.store(voluntary, Ordering::Release);
     sh.quit.store(true, Ordering::Release);
@@ -1117,7 +1272,11 @@ pub(super) fn run_connected(
     drop(audio_stop);
     let _ = ctrl_tx.send(Msg::ReleaseAll);
     let _ = render.join();
-    if let Some((_, player)) = audio { let _ = rt.block_on(player); }
+    if let Some((_, player)) = audio {
+        let _ = rt.block_on(player);
+    }
+    // 关闭分离窗口后从 Shared 取出最后一次使用的连接和端点。给待发送的控制消息留出时间，
+    // 再按退出原因关闭连接，并释放本会话拥有的端点。
     local().hub.close();
     window::close_all_detached(Duration::from_millis(1500));
     let final_conn = sh.active_conn.lock().unwrap().clone();
@@ -1157,8 +1316,7 @@ fn send_codec_change(ctrl: &CtrlTx, caps: u8, epoch: &mut u32) -> Result<()> {
     // At most two downgrades per session: HEVC 4:4:4 -> HEVC 4:2:0 -> H.264.
     *epoch += 1;
     let hevc = caps & CAN_HEVC != 0;
-    ctrl.send(Msg::SetCodec { hevc, yuv444: hevc && caps & CAN_HEVC444 != 0, epoch: *epoch })
-        .map_err(|_| anyhow!("control writer stopped"))
+    ctrl.send(Msg::SetCodec { hevc, yuv444: hevc && caps & CAN_HEVC444 != 0, epoch: *epoch }).map_err(|_| anyhow!("control writer stopped"))
 }
 
 fn silent_text() -> &'static str {
@@ -1175,7 +1333,9 @@ fn peer_close_text(code: u64, reason: &[u8]) -> String {
 /// Why the connection ended, for the window title; None when this side closed it.
 fn why_closed(e: &iroh::endpoint::ConnectionError) -> Option<String> {
     use iroh::endpoint::ConnectionError;
-    if let Some(failure) = private_capture_failure(e) { return Some(failure.text().into()); }
+    if let Some(failure) = private_capture_failure(e) {
+        return Some(failure.text().into());
+    }
     Some(match e {
         ConnectionError::LocallyClosed => return None,
         ConnectionError::ApplicationClosed(c) => peer_close_text(c.error_code.into_inner(), c.reason.as_ref()),
@@ -1186,7 +1346,9 @@ fn why_closed(e: &iroh::endpoint::ConnectionError) -> Option<String> {
 
 /// Why the host closed the connection, in words, if it did.
 fn refusal(reason: ConnectionError, privacy_error: Option<&str>) -> Option<String> {
-    if let Some(failure) = private_capture_failure(&reason) { return Some(failure.text().into()); }
+    if let Some(failure) = private_capture_failure(&reason) {
+        return Some(failure.text().into());
+    }
     Some(match reason {
         ConnectionError::LocallyClosed => return None,
         ConnectionError::ApplicationClosed(c) => {
@@ -1279,17 +1441,17 @@ mod tests {
     }
 
     fn app_close(code: u32) -> ConnectionError {
-        ConnectionError::ApplicationClosed(iroh::endpoint::ApplicationClose {
-            error_code: code.into(),
-            reason: Default::default(),
-        })
+        ConnectionError::ApplicationClosed(iroh::endpoint::ApplicationClose { error_code: code.into(), reason: Default::default() })
     }
 
     #[test]
     fn popout_privacy_transition_is_not_a_user_close_or_a_missing_display() {
-        let reason = |code: u32, detail: &'static [u8]| ConnectionError::ApplicationClosed(iroh::endpoint::ApplicationClose {
-            error_code: code.into(), reason: bytes::Bytes::from_static(detail)
-        });
+        let reason = |code: u32, detail: &'static [u8]| {
+            ConnectionError::ApplicationClosed(iroh::endpoint::ApplicationClose {
+                error_code: code.into(),
+                reason: bytes::Bytes::from_static(detail),
+            })
+        };
         assert!(privacy_rebind(&reason(net::CLOSE_PRIVACY_REBIND, b"")));
         assert!(!privacy_rebind(&reason(crate::proto::CLOSE_DISPLAY_UNAVAILABLE, crate::host::POPOUT_REBIND)));
         assert!(!privacy_rebind(&reason(crate::proto::CLOSE_DISPLAY_UNAVAILABLE, b"detached display unavailable")));
@@ -1322,9 +1484,7 @@ mod tests {
             (crate::host::POPOUT_CAPTURE_UNAVAILABLE, capture_unavailable_text()),
             (crate::host::POPOUT_CAPTURE_INTERRUPTED, capture_interrupted_text()),
         ] {
-            let err = ConnectionError::ApplicationClosed(iroh::endpoint::ApplicationClose {
-                error_code: display.into(), reason: reason.into(),
-            });
+            let err = ConnectionError::ApplicationClosed(iroh::endpoint::ApplicationClose { error_code: display.into(), reason: reason.into() });
             assert_eq!(why_closed(&err).as_deref(), Some(text));
             assert_eq!(refusal(err.clone(), None).as_deref(), Some(text));
             assert_ne!(peer_close_text(net::CLOSE_DENIED.into(), reason), text);
@@ -1350,7 +1510,8 @@ mod tests {
     fn issue11_capture_failure_ends_startup_live_and_reconnect() {
         let code = crate::proto::CLOSE_CAPTURE_FAILED;
         let err = ConnectionError::ApplicationClosed(iroh::endpoint::ApplicationClose {
-            error_code: code.into(), reason: bytes::Bytes::from_static(b"first frame unavailable"),
+            error_code: code.into(),
+            reason: bytes::Bytes::from_static(b"first frame unavailable"),
         });
         let text = format!("{}: first frame unavailable", close_text(code));
         assert_eq!(rejoin_for(&err, true), None);
@@ -1406,10 +1567,7 @@ mod tests {
             reconnect_refusal_action(false, &app_close(display), Some("driver\nnot ready")),
             ReconnectRefusal::NotifyAndClose(format!("{}: driver not ready", close_text(display)))
         );
-        assert_eq!(
-            reconnect_refusal_action(true, &app_close(display), None),
-            ReconnectRefusal::CloseImmediately(close_text(display).to_owned())
-        );
+        assert_eq!(reconnect_refusal_action(true, &app_close(display), None), ReconnectRefusal::CloseImmediately(close_text(display).to_owned()));
         assert_eq!(
             reconnect_refusal_action(true, &app_close(net::CLOSE_DENIED), None),
             ReconnectRefusal::NotifyAndClose(close_text(net::CLOSE_DENIED).to_owned())
