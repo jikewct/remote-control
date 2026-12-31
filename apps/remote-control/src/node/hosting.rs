@@ -2227,3 +2227,75 @@ async fn assistance_requires_a_live_redeemed_code_and_only_permits_a_desktop_pro
     std::fs::remove_dir_all(dir)?;
     Ok(())
 }
+
+#[cfg(feature = "embedded")]
+impl Node {
+    /// Host 间复制复用终端连接池和 Put 帧，取消只重置当前任务的流。
+    pub async fn upload_with_progress(
+        &self, target: EndpointId, local: PathBuf, remote: String, options: term::CpCliOpts,
+        cancel: impl std::future::Future<Output = ()>,
+        mut progress: impl FnMut(Option<(String, u64)>, u64, &'static str),
+    ) -> Result<Option<(u64, u64)>> {
+        use term::protocol::{DATA, DONE, ERROR, FILE, Fields, OPEN, READY, WAITING, read_frame, send_tree_filtered, write_frame};
+        let lease = term_lease(&self.sh, target);
+        tokio::pin!(cancel);
+        let (conn, mut send, mut recv) = tokio::select! {
+            biased;
+            _ = &mut cancel => return Ok(None),
+            result = open_pooled_term_stream(&self.sh, target, &lease) => result?,
+        };
+        let mut open = term::Open::basic(term::What::Put, remote, String::new());
+        open.max_bytes = options.max_bytes;
+        let upload = async {
+            write_frame(&mut send, OPEN, &open.encode()).await?;
+            loop {
+                match read_frame(&mut recv).await? {
+                    Some((READY, _)) => break,
+                    Some((WAITING, _)) => continue,
+                    Some((ERROR, message)) => bail!("{}", String::from_utf8_lossy(&message)),
+                    _ => bail!("upload not accepted"),
+                }
+            }
+            let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+            let producer = tokio::task::spawn_blocking(move || {
+                send_tree_filtered(&local, &tx, &options.excludes, options.max_bytes)
+            });
+            while let Some((kind, payload)) = rx.recv().await {
+                write_frame(&mut send, kind, &payload).await?;
+                let path = match net::selected_path_kind_rtt(&conn).0 {
+                    PathKind::Direct => "direct",
+                    PathKind::Relay | PathKind::Public => "relay",
+                    _ => "unknown",
+                };
+                if kind == FILE {
+                    let mut fields = Fields::new(&payload);
+                    progress(Some((fields.str()?, fields.u64()?)), 0, path);
+                } else if kind == DATA {
+                    progress(None, payload.len() as u64, path);
+                }
+            }
+            producer.await??;
+            Ok::<_, anyhow::Error>(())
+        };
+        let result = tokio::select! {
+            biased;
+            _ = &mut cancel => None,
+            result = upload => Some(result),
+        };
+        // 接收端在写入线程退出后回复 DONE 或 ERROR。取消时等待收尾，避免和临时目录清理竞争。
+        if !matches!(result, Some(Ok(()))) {
+            let _ = send.reset(0u32.into());
+            let _ = tokio::time::timeout(Duration::from_secs(5), recv.read_to_end(65536)).await;
+            return result.transpose().map(|_| None);
+        }
+        let _ = send.finish();
+        match tokio::time::timeout(Duration::from_secs(60), read_frame(&mut recv)).await?? {
+            Some((DONE, payload)) => {
+                let mut fields = Fields::new(&payload);
+                Ok(Some((fields.u64()?, fields.u64()?)))
+            }
+            Some((ERROR, message)) => bail!("{}", String::from_utf8_lossy(&message)),
+            _ => bail!("upload interrupted"),
+        }
+    }
+}

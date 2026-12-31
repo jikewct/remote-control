@@ -11,7 +11,7 @@ mod cli;
 mod client;
 mod gui;
 mod host;
-mod protocol;
+pub(crate) mod protocol;
 mod shell;
 #[cfg(any(test, feature = "desktop"))]
 mod skill;

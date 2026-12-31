@@ -7,6 +7,7 @@ use std::{
     sync::Arc,
 };
 
+pub use crate::term::protocol::matches_exclude;
 pub use crate::term::{CpCliOpts, ExecCliOpts, ExecResult, GuiReq, ShellKind};
 pub use iroh::{EndpointId, RelayUrl};
 pub use crate::{RelayEvent, RelayOptions};
