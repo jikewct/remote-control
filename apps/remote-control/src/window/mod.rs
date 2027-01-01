@@ -723,8 +723,12 @@ impl WindowInstance {
     }
 }
 
-// Only the old view/lobby entry points use the primary. Explicit windows never replace it.
-static PRIMARY: LazyLock<Arc<WindowInstance>> = LazyLock::new(|| Arc::new(WindowInstance::empty()));
+// 独立查看器使用默认实例，父进程退出监听器也能找到它。大厅窗口单独创建，互不覆盖。
+static PRIMARY: LazyLock<Arc<WindowInstance>> = LazyLock::new(new_instance);
+
+pub(crate) fn new_instance() -> Arc<WindowInstance> {
+    Arc::new(WindowInstance::empty())
+}
 thread_local! {
     static BOUND: std::cell::RefCell<Option<Arc<WindowInstance>>> = const { std::cell::RefCell::new(None) };
     static UI: std::rc::Rc<ViewerUiCtx> = std::rc::Rc::new(ViewerUiCtx::new());
@@ -815,16 +819,17 @@ fn launch_instance(
     state: Arc<WindowState>, quality: Arc<crate::quality::QualitySession>,
     audio: Arc<crate::audio::config::AudioSession>, title: &str, client: (u32, u32), show: bool,
 ) -> Result<ViewerWindowHandle> {
-    let viewer = create_instance(state, quality, audio, title, client, show, || {})?;
+    let viewer = create_instance(new_instance(), state, quality, audio, title, client, show, || {})?;
     viewer.ready()?;
     Ok(viewer)
 }
 
+// 先绑定画质、音频和启动参数，再启动 UI 线程。调用方可在 ready 之前并行拨号和探测 GPU。
 pub(crate) fn create_instance(
+    win: Arc<WindowInstance>,
     state: Arc<WindowState>, quality: Arc<crate::quality::QualitySession>,
     audio: Arc<crate::audio::config::AudioSession>, title: &str, client: (u32, u32), show: bool, setup: impl FnOnce(),
 ) -> Result<ViewerWindowHandle> {
-    let win = Arc::new(WindowInstance::empty());
     win.bind_sessions(quality, audio)?;
     let handle = ViewerWindowHandle(win);
     handle.with(setup);

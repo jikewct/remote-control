@@ -11,9 +11,9 @@ pub(crate) struct AdapterHint {
 }
 pub(crate) type ViewerGpuCache = Arc<Mutex<Option<AdapterHint>>>;
 
-pub(super) struct SelectedGpu {
+struct SelectedGpu {
     gpu: Gpu,
-    pub(super) caps: u8,
+    caps: u8,
 }
 
 /// Candidate construction is lazy: don't wake another GPU after reaching the ceiling.
@@ -29,7 +29,7 @@ fn best_gpu<T>(candidates: impl Iterator<Item = (T, u8)>, ceiling: u8) -> Option
     best
 }
 
-pub(super) fn select_gpu(limit: Option<u8>, cache: Option<&ViewerGpuCache>, exclude: &[LUID]) -> Result<SelectedGpu> {
+fn select_gpu(limit: Option<u8>, cache: Option<&ViewerGpuCache>, exclude: &[LUID]) -> Result<SelectedGpu> {
     let ceiling = normalize_hevc_caps(limit.unwrap_or(ALL_HEVC));
     // Only an uncapped lobby launch can reuse the globally best adapter: a
     // lower ceiling can change which DXGI-first candidate wins a tie.
@@ -341,25 +341,28 @@ fn build_renderer(hwnd: HWND, warp_only: bool, mut initial: Option<SelectedGpu>,
     }
 }
 
-/// The renderer stays on its own OS thread: its D3D context and swap chain never cross apartments.
-pub(super) struct EarlyRender {
+/// 拨号期间就启动渲染线程。GPU、D3D 上下文和交换链始终留在同一线程，
+/// 握手只取能力位，收到主机的画面信息后再通过 attach 交付帧队列。
+pub(super) struct PreparedRenderer {
     h264_only: bool,
     probed: std::sync::mpsc::Receiver<Result<u8>>,
     start: std::sync::mpsc::Sender<(Arc<Shared>, Arc<FrameQueue>)>,
     worker: std::thread::JoinHandle<()>,
 }
 
-impl EarlyRender {
+impl PreparedRenderer {
     pub fn start(window: window::ViewerWindowHandle, hint: Option<u8>, cache: Option<ViewerGpuCache>) -> Result<Self> {
         let (caps, probed) = std::sync::mpsc::channel();
         let (start, wait) = std::sync::mpsc::channel::<(Arc<Shared>, Arc<FrameQueue>)>();
         let worker = std::thread::Builder::new().name("viewer-render".into()).spawn(crate::session_log::worker(move || {
             let selected = mf::init_thread().map_err(anyhow::Error::from).and_then(|()| select_gpu(hint, cache.as_ref(), &[]));
             let ceiling = selected.as_ref().map_or(0, |s| s.caps);
+            // 先报告能力，让 Hello 无需等待着色器编译或窗口创建。
             let _ = caps.send(selected.as_ref().map(|s| s.caps).map_err(|e| anyhow!("{e:#}")));
             crate::torgb::precompile();
             let mut excluded = Vec::new();
             let renderer = window.ready().and_then(|()| build_renderer(window.picture(), false, selected.ok(), ceiling, &mut excluded));
+            // 若拨号或握手失败，发送端会随准备资源一起释放，此线程直接结束。
             let Ok((sh, frames)) = wait.recv() else { return };
             let result = renderer.and_then(|(selected, presenter)| render_ready(&sh, frames, window.picture(), selected, presenter, excluded));
             if let Err(e) = result { super::session::render_error(&sh, e); }
@@ -384,23 +387,6 @@ impl EarlyRender {
         self.start.send((sh, frames)).map_err(|_| anyhow!("render worker stopped"))?;
         Ok(self.worker)
     }
-}
-
-#[cfg(windows)]
-/// Decodes every frame (delta frames depend on each other) and presents the newest.
-pub(super) fn render_loop(
-    sh: &Shared,
-    frames: Arc<FrameQueue>,
-    hwnd: HWND,
-    initial_gpu: super::connection::InitialGpu,
-    precompile: std::thread::JoinHandle<()>,
-) -> Result<()> {
-    mf::init_thread()?;
-    let _ = precompile.join();
-    let mut excluded = Vec::new();
-    let ceiling = normalize_hevc_caps(*sh.caps.borrow());
-    let (selected, presenter) = build_renderer(hwnd, false, initial_gpu.take(), ceiling, &mut excluded)?;
-    render_ready(sh, frames, hwnd, selected, presenter, excluded)
 }
 
 fn render_ready(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND, selected: SelectedGpu, presenter: Presenter, mut excluded: Vec<LUID>) -> Result<()> {

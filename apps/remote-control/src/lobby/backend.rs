@@ -874,8 +874,7 @@ pub struct Backend {
     sh: Arc<Sh>,
 }
 
-#[cfg(not(windows))]
-fn dial_proof_reply(reply: &str, session: EndpointId) -> Result<(&str, &str, EndpointId)> {
+pub(crate) fn dial_proof_reply(reply: &str, session: EndpointId) -> Result<(&str, &str, EndpointId)> {
     let (proof, plan) = reply.split_once('\t').context("missing dial-proof plan")?;
     anyhow::ensure!(!proof.is_empty(), "missing service device proof");
     Ok((proof, plan, crate::ident::identify(session, proof)?))
@@ -2298,10 +2297,12 @@ impl Backend {
         self.sh.changed();
         let sh = self.sh.clone();
         let name = name.to_string();
+        // 从已有的账户目录快照取设备码。局域网临时设备可能没有账户信息。
+        let device_code = self.snap().devs.iter().find(|d| d.id == id).and_then(|d| d.account.as_ref()).map(|a| a.device_code.clone());
         let r = std::thread::Builder::new().name("session".into()).spawn(move || {
             #[cfg(feature = "embedded")]
             crate::embedded::desktop_bridge::report(id, crate::embedded::desktop_bridge::SessionPhase::Connecting);
-            let result = session(&sh, id, &name, click_at);
+            let result = session(&sh, id, &name, device_code, click_at);
             #[cfg(feature = "embedded")]
             {
                 use crate::embedded::desktop_bridge::{report, SessionPhase};
@@ -2824,21 +2825,27 @@ fn cached_hevc_hint<T: Clone>(caps: Option<&T>, extra: &[String]) -> Option<T> {
 }
 
 #[cfg(windows)]
-fn session(sh: &Arc<Sh>, id: EndpointId, name: &str, click_at: Instant) -> Result<()> {
+fn session(sh: &Arc<Sh>, id: EndpointId, name: &str, device_code: Option<String>, click_at: Instant) -> Result<()> {
     let path = sh.key.with_file_name(format!("session-{}.log", id.fmt_short()));
     let sink = match open_session_log(&path) {
         Ok(file) => crate::session_log::Sink::new(file),
         Err(e) => { log!("lobby: could not open {}: {e}", path.display()); crate::session_log::Sink::Stderr }
     };
-    crate::session_log::root(sink, || session_in_process(sh, id, name, click_at))
+    crate::session_log::root(sink, || {
+        crate::view::ViewerTrace::run(&sh.key, name, device_code.as_deref(), id, "lobby", |trace| {
+            session_in_process(sh, id, name, device_code.clone(), click_at, trace)
+        })
+    })
 }
 
 #[cfg(windows)]
-fn session_in_process(sh: &Arc<Sh>, id: EndpointId, name: &str, click_at: Instant) -> Result<()> {
+fn session_in_process(sh: &Arc<Sh>, id: EndpointId, name: &str, device_code: Option<String>, click_at: Instant, trace: crate::view::ViewerTrace) -> Result<()> {
     let device = sh.snap.lock().unwrap().me.parse().context("missing local device identity")?;
     let source = ViewerSource { sh: sh.clone(), _outbound_user: sh.outbound_users.clone(), device };
-    let plan = sh.rt.block_on(source.plan(id))?;
-    let view = if sh.view_args.is_empty() {
+    let started = Instant::now();
+    let plan = sh.rt.block_on(source.plan(id)).inspect_err(|e| trace.failure("dial_plan", e))?;
+    trace.record(|| tracing::info!(target: "node", elapsed_ms = started.elapsed().as_millis(), "Received connection plan from lobby"));
+    let mut view = if sh.view_args.is_empty() {
         crate::view::ViewArgs::from_lobby(
             id,
             name.to_string(),
@@ -2894,14 +2901,15 @@ fn session_in_process(sh: &Arc<Sh>, id: EndpointId, name: &str, click_at: Instan
     });
     let gpu_cache = cached_hevc_hint(Some(&sh.hevc_caps), &sh.view_args);
     let launch = crate::view::LobbyLaunch { source, plan, click_at, report, register, gpu_cache };
-    let result = crate::view::run_lobby(view, launch);
+    view.device_code = device_code;
+    let result = crate::view::run_lobby(view, launch, trace);
     if sh.sessions.lock().unwrap().get(&id).is_some_and(|e| e.cancelled) { Ok(()) } else { result }
 }
 
 #[cfg(not(windows))]
 /// Runs `view` with a session key of its own and the node's proof for it,
 /// following its `@status` lines. Errors are what the user is told.
-fn session(sh: &Arc<Sh>, id: EndpointId, name: &str, click_at: Instant) -> Result<()> {
+fn session(sh: &Arc<Sh>, id: EndpointId, name: &str, device_code: Option<String>, click_at: Instant) -> Result<()> {
     let session_key = SecretKey::generate();
     let reply = sh.request(&format!("dial-proof\t{id}\t{}", session_key.public()))?;
     let (proof, dial, _) = dial_proof_reply(&reply, session_key.public())?;
@@ -2929,6 +2937,7 @@ fn session(sh: &Arc<Sh>, id: EndpointId, name: &str, click_at: Instant) -> Resul
     args.extend(sh.view_args.iter().cloned());
     let log_path = sh.key.with_file_name(format!("session-{}.log", id.fmt_short()));
     log!("lobby: session to {name}: {}", args.join(" "));
+    if let Some(code) = device_code { args.push(format!("--device-code={code}")); }
     if sh.sessions.lock().unwrap().get(&id).is_some_and(|e| e.cancelled) {
         return Ok(());
     }

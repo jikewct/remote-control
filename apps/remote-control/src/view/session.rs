@@ -1,8 +1,6 @@
-use super::connection::{RELAY_TRY, Route};
+use super::connection::{RELAY_TRY, Route, ViewerInput, ViewerPresentation};
 use super::control::{coalesce_ctrl, drain_stale_inputs_for_reconnect, encode_stamped_batch, spawn_ctrl_read, spawn_watchdog};
-#[cfg(windows)]
-use super::decode::render_loop;
-use super::stats::{script_loop, stats_loop};
+use super::stats::{StatsOptions, script_loop, stats_loop};
 use super::*;
 #[cfg(not(target_os = "macos"))]
 use crate::audio::PlayerSignal as PlaybackSignal;
@@ -148,84 +146,67 @@ pub(super) async fn send_hello(conn: &Connection, hello: Msg, primary: bool) -> 
     Ok((send, recv, sent))
 }
 
+// 只交接一次首次连接。first_stream 保留 Hello 的发送错误，供服务交接恢复流程判断。
+pub(super) struct ConnectedViewer {
+    pub trace: ViewerTrace,
+    pub route: Route,
+    pub conn: Connection,
+    pub initial_dial: InitialDial,
+    pub first_stream: HelloStreams,
+    pub caps: u8,
+    pub input: ViewerInput,
+    pub presentation: ViewerPresentation,
+}
+
 // 接手 run_core 的首次连接和 Hello 发送结果，管理一个查看窗口的整个会话。
 // 窗口、渲染线程和控制写任务跨重连复用。控制读流、视频接收、单向流分发和看门狗
 // 随 QUIC 连接更换。首次握手在当前线程等待，运行中的重连交给后台任务。
-#[allow(clippy::too_many_arguments)]
-pub(super) fn run_connected(
-    rt: &tokio::runtime::Runtime,
-    a: &ViewArgs,
-    mut route: Route,
-    initial_conn: &Connection,
-    initial_dial: InitialDial,
-    first_stream: HelloStreams,
-    caps: u8,
-    #[cfg(windows)] early: Option<super::connection::EarlyWindow>,
-    #[cfg(windows)] initial_gpu: super::connection::InitialGpu,
-    #[cfg(windows)] precompile: Option<std::thread::JoinHandle<()>>,
-) -> Result<()> {
+pub(super) fn run_connected(runtime: &tokio::runtime::Runtime, args: &ViewArgs, connected: ConnectedViewer) -> Result<()> {
+    let ConnectedViewer { trace, mut route, conn, initial_dial, first_stream, caps, input, presentation } = connected;
     // 会话级资源一直保留到窗口退出。每次重连只替换网络连接及其接收任务。
     #[cfg(windows)]
     let _wlan_lifetime = keep_wlan_low_latency_until_exit()?;
-    prepare_connected_viewer(a, initial_conn, &initial_dial)?;
+    prepare_connected_viewer(args, &conn, &initial_dial)?;
 
     // 先接管输入队列，再接入配置消息。早期窗口的时间基准必须和已入队的事件一起保留。
-    let inputs = start_session_controls(
-        rt,
-        #[cfg(windows)]
-        early,
-    )?;
-    let (session, mut events, mut services) = initialize_session(
-        a,
-        &route,
-        initial_conn,
-        initial_dial,
-        caps,
-        inputs.control,
-        inputs.plain_tx,
-        inputs.writer_tx,
-        #[cfg(target_os = "macos")]
-        inputs.playback,
-    );
+    let controls = start_session_controls(runtime, input)?;
+    let (session, mut events, mut services) = initialize_session(args, &route, &conn, initial_dial, caps, controls, trace);
 
     // 首次握手可能跨越主机服务交接。成功后接管的是最终连接，不能再使用最初的流和任务。
     let bound_scope = crate::popout_link::revision();
+    let trace = &session.shared.trace;
+    let handshake_started = Instant::now();
     let (active, picture) =
-        complete_initial_handshake(rt, a, &session, &mut services, &mut route, initial_conn.clone(), first_stream, &mut events.hello_caps)?;
-    let window = open_window_and_start_rendering(
-        a,
-        &session,
-        &picture,
-        #[cfg(windows)]
-        inputs.early,
-        #[cfg(windows)]
-        initial_gpu,
-        #[cfg(windows)]
-        precompile,
-    )?;
+        complete_initial_handshake(runtime, args, &session, &mut services, &mut route, conn, first_stream, &mut events.hello_caps)
+            .inspect_err(|e| trace.failure("desktop_handshake", e))?;
+    trace.record(|| tracing::info!(target: "handshake", width = picture.width, height = picture.height,
+        placeholder = picture.encoder.is_empty(), elapsed_ms = handshake_started.elapsed().as_millis(), "Desktop handshake complete"));
+    let window = open_window_and_start_rendering(args, &session, &picture, presentation)
+        .inspect_err(|e| trace.failure("window_render", e))?;
+    trace.record(|| tracing::info!(target: "session", "Renderer attached, monitoring connection"));
 
     // 窗口和渲染线程已经就绪，后台任务可以开始监测连接、处理切线和重连。
-    start_session_monitoring(rt, a, &session, &window.state, picture.encoder, route.link.from_lobby);
+    start_session_monitoring(runtime, args, &session, &window.state, picture.encoder, route.link.uses_node());
     let reconnect = ReconnectManager {
         session: session.clone(),
         state: window.state.clone(),
         route,
         events,
         bound_scope,
-        paired_child: a.popout_pipe && !session.primary,
+        paired_child: args.popout_pipe && !session.primary,
         clipboard: services.clipboard.clone(),
         audio_reset: services.audio_stop.as_ref().map(|stop| stop.0.clone()),
     };
-    rt.spawn(crate::session_log::task(reconnect.monitor_connection(active)));
-    if let Some(path) = a.script.clone() {
+    runtime.spawn(crate::session_log::task(reconnect.monitor_connection(active)));
+    if let Some(path) = args.script.clone() {
         // 可选脚本与真实窗口使用相同的共享状态和帧队列。
         let (sh, frames) = (session.shared.clone(), session.frames.clone());
-        rt.spawn(crate::session_log::task(async move { script_loop(&sh, &frames, &path).await }));
+        runtime.spawn(crate::session_log::task(async move { script_loop(&sh, &frames, &path).await }));
     }
 
-    // 窗口消息循环占用当前线程。退出后先停本地生产者和播放器，再关闭最后一条活动线路。
+    // 在当前线程等待窗口退出，先停本地生产者和播放器，再关闭最后一条活动线路。
     window.wait_until_closed();
-    shutdown_session(rt, &session, window, services);
+    shutdown_session(runtime, &session, window, services);
     Ok(())
 }
 
@@ -258,35 +239,18 @@ fn prepare_connected_viewer(a: &ViewArgs, conn: &Connection, initial_dial: &Init
 type WriterBinding = (SendStream, watch::Receiver<u8>, mpsc::UnboundedReceiver<Msg>);
 type WriterTx = mpsc::UnboundedSender<Option<WriterBinding>>;
 
-#[cfg(windows)]
-type EarlyWindowParts = (window::ViewerWindowHandle, Arc<WindowState>, super::decode::EarlyRender);
-
 struct SessionControls {
     control: CtrlTx,
     plain_tx: mpsc::UnboundedSender<Msg>,
     writer_tx: WriterTx,
-    #[cfg(windows)]
-    early: Option<EarlyWindowParts>,
     #[cfg(target_os = "macos")]
     playback: Arc<PlaybackSignal>,
 }
 
 // 转发任务和写任务只启动一次。窗口输入自带时间戳，配置消息由转发任务包装后进入同一队列。
-fn start_session_controls(rt: &tokio::runtime::Runtime, #[cfg(windows)] early: Option<super::connection::EarlyWindow>) -> Result<SessionControls> {
-    // 早期窗口可能已经产生输入，必须连同原时间基准一起接管队列，才能正确判断事件是否过期。
-    #[cfg(windows)]
-    let (input_epoch, stamped_tx, ctrl_rx, early) = match early {
-        Some(e) => (e.epoch, e.tx, e.rx, Some((e.window, e.state, e.render))),
-        None => {
-            let (tx, rx) = mpsc::unbounded_channel();
-            (Instant::now(), tx, rx, None)
-        }
-    };
-    #[cfg(not(windows))]
-    let input_epoch = Instant::now();
-    #[cfg(not(windows))]
-    let (stamped_tx, ctrl_rx) = mpsc::unbounded_channel::<StampedMsg>();
-    let ctrl_tx = CtrlTx::with_scroll(stamped_tx, input_epoch, crate::quality::current().invert_scroll_flag());
+fn start_session_controls(rt: &tokio::runtime::Runtime, input: ViewerInput) -> Result<SessionControls> {
+    // 同一个发送端也保存在窗口状态中，不能在这里重建队列或重置输入时钟。
+    let ViewerInput { control: ctrl_tx, receiver: ctrl_rx, epoch: input_epoch } = input;
     let plain_ctrl = ctrl_tx.clone();
     #[cfg(target_os = "macos")]
     let playback = Arc::new(PlaybackSignal::new()?);
@@ -314,8 +278,6 @@ fn start_session_controls(rt: &tokio::runtime::Runtime, #[cfg(windows)] early: O
         control: ctrl_tx,
         plain_tx,
         writer_tx,
-        #[cfg(windows)]
-        early,
         #[cfg(target_os = "macos")]
         playback,
     })
@@ -554,18 +516,22 @@ impl SessionServices {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn initialize_session(
     a: &ViewArgs,
     route: &Route,
     conn: &Connection,
     initial_dial: InitialDial,
     caps: u8,
-    ctrl_tx: CtrlTx,
-    plain_tx: mpsc::UnboundedSender<Msg>,
-    writer_tx: WriterTx,
-    #[cfg(target_os = "macos")] playback: Arc<PlaybackSignal>,
+    controls: SessionControls,
+    trace: ViewerTrace,
 ) -> (ViewerSession, SessionEvents, SessionServices) {
+    let SessionControls {
+        control: ctrl_tx,
+        plain_tx,
+        writer_tx,
+        #[cfg(target_os = "macos")]
+        playback,
+    } = controls;
     // 渲染端可以更新解码能力。运行中的连接据此请求切换编码，下一次 Hello 也读取最新值。
     // Shared 让窗口和后台任务能找到当前连接及端点，重连后两者都可能与首次拨号不同。
     let (caps, hello_caps) = watch::channel(caps);
@@ -574,6 +540,7 @@ fn initialize_session(
         spec.caps.set(hello_caps.clone()).expect("single initial desktop session");
     }
     let sh = Arc::new(Shared {
+        trace,
         // 只有可控制的主窗口可申请桌面分辨率。无效尺寸按未指定处理。
         desktop_resolution: if !a.view_only && a.display.is_none() {
             a.desktop_resolution.as_deref().and_then(|size| {
@@ -854,6 +821,7 @@ fn complete_initial_handshake(
             }
         };
         if is_handoff_close(&conn) {
+            sh.trace.record(|| tracing::warn!(target: "handshake", "Host handoff in progress, reconnecting"));
             // 多次服务交接共用同一截止时间，不能每次重发 Hello 都重新计时。
             let deadline = *handoff_deadline.get_or_insert_with(|| Instant::now() + Duration::from_secs(45));
             conn = rt.block_on(while_open(Some(&conn), redial_during_initial_handoff(route, sh, deadline)))??;
@@ -861,6 +829,9 @@ fn complete_initial_handshake(
         }
         // 私有屏幕不可用时额外通知父进程，让它处理分离窗口的失败状态。
         let closed = conn.close_reason();
+        if let Some(code) = closed.as_ref().and_then(terminal_close_code) {
+            sh.trace.record(|| tracing::warn!(target: "handshake", code, "Host closed connection during handshake"));
+        }
         if a.private_display && closed.as_ref().and_then(private_capture_failure) == Some(PrivateCaptureFailure::Unavailable) {
             println!("@popout-capture-failed {}", std::process::id());
         }
@@ -929,58 +900,47 @@ struct SessionWindow {
     state: Arc<WindowState>,
     render: std::thread::JoinHandle<()>,
     #[cfg(windows)]
-    viewer: Option<window::ViewerWindowHandle>,
+    viewer: window::ViewerWindowHandle,
 }
 
 impl SessionWindow {
     fn wait_until_closed(&self) {
-        // 当前线程在这里等待窗口关闭。早期窗口已有消息循环，其余窗口由当前线程运行消息循环。
+        // Windows 的 UI 线程已在拨号时启动，其他平台在当前主线程运行消息循环。
         #[cfg(windows)]
-        if let Some(viewer) = &self.viewer {
-            viewer.wait_closed();
-        } else {
-            window::run_loop();
-        }
+        self.viewer.wait_closed();
         #[cfg(not(windows))]
         window::run_loop();
     }
 }
 
-// 主线程创建原生窗口并接管输入，渲染循环独立运行。大厅预建窗口时复用它的状态和渲染线程。
+// 按平台接入画面。这里仅依赖已准备的显示资源，不再判断窗口由哪个入口启动。
 fn open_window_and_start_rendering(
     a: &ViewArgs,
     session: &ViewerSession,
     picture: &PictureInfo,
-    #[cfg(windows)] early: Option<EarlyWindowParts>,
-    #[cfg(windows)] initial_gpu: super::connection::InitialGpu,
-    #[cfg(windows)] precompile: Option<std::thread::JoinHandle<()>>,
+    presentation: ViewerPresentation,
 ) -> Result<SessionWindow> {
     let (sh, frames) = (&session.shared, &session.frames);
     let ctrl_tx = &sh.ctrl;
     let (width, height, encoder) = (picture.width, picture.height, &picture.encoder);
     log!("stream {width}x{height}, host encoder {encoder}");
     sh.paused.report_connected(status);
-    let title = a.name.clone().unwrap_or_else(|| a.id.fmt_short().to_string());
-    // Windows 早期窗口已持有输入状态和渲染资源，直接显示并复用。空编码器名称表示
-    // 当前只有占位尺寸，尚未收到真实的视频参数。
+    // Windows 的占位窗口在拿到有效流尺寸后更新。编码器为空表示主机还未返回真实画面信息。
     #[cfg(windows)]
-    let (wstate, hwnd, early_render, viewer) = if let Some((view, state, render)) = early {
-        view.ready()?;
+    let ViewerPresentation { viewer, state: wstate, renderer } = presentation;
+    #[cfg(windows)]
+    {
+        viewer.ready()?;
         if !encoder.is_empty() {
             window::set_stream((width, height));
         }
-        view.reveal();
-        (state, view.picture(), Some(render), Some(view))
-    } else {
-        let stream = if encoder.is_empty() { (0, 0) } else { (width, height) };
-        let state = WindowState::new(ctrl_tx.clone(), stream, !a.view_only, a.hook_test);
-        let hwnd = window::create(state.clone(), &title, window::initial_client_size((width, height)))?;
-        (state, hwnd, None, None)
-    };
+        viewer.reveal();
+    }
+    // macOS 和 Linux 要在主线程创建窗口，此时可以直接采用主机返回的尺寸。
     #[cfg(not(windows))]
     let wstate = WindowState::new(ctrl_tx.clone(), (width, height), !a.view_only, a.hook_test);
     #[cfg(not(windows))]
-    let hwnd = window::create(wstate.clone(), &title, window::initial_client_size((width, height)))?;
+    let hwnd = window::create(wstate.clone(), &presentation.title, window::initial_client_size((width, height)))?;
     // 手柄只由可控制的主窗口转发，分离窗口不重复捕获。
     if session.primary && !a.view_only {
         #[cfg(windows)]
@@ -988,15 +948,12 @@ fn open_window_and_start_rendering(
             ctrl_tx.clone(),
             wstate.focused.clone(),
             sh.gamepad_ready.clone(),
-            window::bound_handle().expect("viewer window"),
+            viewer.clone(),
         );
         #[cfg(not(windows))]
         let gamepad = crate::gamepad::GamepadViewer::start(ctrl_tx.clone(), wstate.focused.clone(), sh.gamepad_ready.clone());
         *sh.gamepad.lock().unwrap() = Some(Arc::new(gamepad));
     }
-    #[cfg(windows)]
-    // 仅传递原生句柄值，渲染线程内再还原 HWND。
-    let hwnd_raw = hwnd.0 as isize;
     #[cfg(windows)]
     {
         let frames_wake = frames.clone();
@@ -1008,26 +965,18 @@ fn open_window_and_start_rendering(
         window::set_cursor_wake(Arc::new(move || frames_wake.wake()));
     }
 
-    // 已有渲染线程时只需接入共享状态和帧队列。其余情况在独立线程创建渲染循环。
-    let cold_render = || -> Result<std::thread::JoinHandle<()>> {
-        let (sh, frames) = (sh.clone(), frames.clone());
-        std::thread::Builder::new()
-            .name("render".into())
-            .spawn(crate::session_log::worker(move || {
-                #[cfg(windows)]
-                let r = render_loop(&sh, frames, HWND(hwnd_raw as *mut _), initial_gpu, precompile.expect("standalone shader worker"));
-                #[cfg(not(windows))]
-                let r = render::render_loop(&sh, frames, hwnd);
-                if let Err(e) = r {
-                    render_error(&sh, e);
-                }
-            }))
-            .map_err(Into::into)
-    };
+    // Windows 让已经完成探测的线程接管帧队列，避免再次选择 GPU 或跨线程传递 D3D 上下文。
     #[cfg(windows)]
-    let render = if let Some(early) = early_render { early.attach(sh.clone(), frames.clone())? } else { cold_render()? };
+    let render = renderer.attach(sh.clone(), frames.clone())?;
     #[cfg(not(windows))]
-    let render = cold_render()?;
+    let render = {
+        let (sh, frames) = (sh.clone(), frames.clone());
+        std::thread::Builder::new().name("render".into()).spawn(crate::session_log::worker(move || {
+            if let Err(e) = render::render_loop(&sh, frames, hwnd) {
+                render_error(&sh, e);
+            }
+        }))?
+    };
     Ok(SessionWindow {
         state: wstate,
         render,
@@ -1043,7 +992,7 @@ fn start_session_monitoring(
     session: &ViewerSession,
     wstate: &Arc<WindowState>,
     encoder: String,
-    from_lobby: bool,
+    uses_node: bool,
 ) {
     let (sh, counters) = (&session.shared, &session.counters);
     {
@@ -1061,9 +1010,9 @@ fn start_session_monitoring(
     // 统计失败仅写日志，不中断正在显示的桌面。
     {
         let (sh, wstate, counters) = (sh.clone(), wstate.clone(), counters.clone());
-        let (csv, seconds, probe) = (a.csv.clone(), a.seconds, a.probe);
+        let options = StatsOptions::new(a, uses_node);
         rt.spawn(crate::session_log::task(async move {
-            if let Err(e) = stats_loop(sh, wstate, counters, encoder, csv, seconds, probe, from_lobby).await {
+            if let Err(e) = stats_loop(sh, wstate, counters, encoder, options).await {
                 log!("stats: {e:#}");
             }
         }));
@@ -1123,6 +1072,7 @@ impl ReconnectManager {
             window::set_remote_lock_state(false, false);
             let (rejoin, message) = match &change {
                 Ok(want) => {
+                    self.session.shared.trace.record(|| tracing::info!(target: "reconnect", relay_only = *want, "User requested route change"));
                     log!("route: {}; connecting again", if *want { "relay only" } else { "auto" });
                     (None, tr("正在切换线路…", "Switching route…"))
                 }
@@ -1172,6 +1122,11 @@ impl ReconnectManager {
         } else {
             rejoin_for(reason, silent)
         };
+        if !leaving {
+            // 只记录本地分类和协议关闭码，不写入对端提供的自由文本。
+            sh.trace.record(|| tracing::warn!(target: "reconnect", silent, code = ?terminal_close_code(reason),
+                reason = ?why, "Connection interrupted"));
+        }
         let Some(why_rejoin) = why else {
             if window::detached()
                 && (terminal_close_code(reason) == Some(crate::proto::CLOSE_DISPLAY_UNAVAILABLE) || private_capture_failure(reason).is_some())
@@ -1260,6 +1215,7 @@ impl ReconnectManager {
             _ => None,
         };
         let mut first_attempt = true;
+        let mut attempt_number = 0u32;
         let mut layout_retries = (self.bound_scope, 0);
         loop {
             if self.closing() {
@@ -1312,8 +1268,14 @@ impl ReconnectManager {
             }
 
             // 一轮尝试包括刷新线路、拨号、重发 Hello 和确认画面。只有明确拒绝才进入拒绝处理。
+            attempt_number += 1;
+            self.session.shared.trace.record(|| tracing::debug!(target: "reconnect", attempt_number, delay_ms = wait.as_millis(), "Starting reconnect attempt"));
             match self.try_reconnect(rescope, attempt_scope, rejoin.is_some()).await {
-                Ok(active) => return Some(active),
+                Ok(active) => {
+                    let (path, _, _) = net::selected_path(&active.conn);
+                    self.session.shared.trace.reconnected(started.elapsed(), path_kind_code(path));
+                    return Some(active);
+                }
                 Err(ReconnectFailure::Retry) => continue,
                 Err(ReconnectFailure::Stop) => return None,
                 Err(ReconnectFailure::Exhausted) => break,
@@ -1322,6 +1284,7 @@ impl ReconnectManager {
                     if rescope && park_refused_scope(&reason, attempt_scope, &mut self.bound_scope, &mut layout_retries) {
                         continue;
                     }
+                    self.session.shared.trace.record(|| tracing::error!(target: "reconnect", code = ?terminal_close_code(&reason), "Host rejected reconnection"));
                     self.close_after_refusal(reason).await;
                     return None;
                 }
@@ -1329,9 +1292,10 @@ impl ReconnectManager {
         }
         let sh = &self.session.shared;
         if !self.closing() {
+            sh.trace.record(|| tracing::error!(target: "reconnect", attempt_number, elapsed_ms = started.elapsed().as_millis(), "Reconnection timed out"));
             log!("reconnect timed out after {} s", REJOIN_FOR.as_secs());
             sh.quit.store(true, Ordering::Release);
-            closed_status(tr("重连超时", "Reconnect timed out").to_string());
+            closed_status(tr("Reconnection timed out", "Reconnect timed out").to_string());
             crate::toolbar::closed(tr("重连超时，连接已断开", "Reconnect timed out; disconnected"));
             tokio::time::sleep(CLOSED_NOTICE).await;
             window::close();
@@ -1585,6 +1549,7 @@ fn shutdown_session(rt: &tokio::runtime::Runtime, session: &ViewerSession, windo
         c.disconnect();
     }
     let voluntary = window.state.closed.load(Ordering::Acquire) && !sh.quit.load(Ordering::Acquire);
+    sh.trace.record(|| tracing::info!(target: "shutdown", voluntary, "Window closed, stopping session services"));
     sh.user_exit.store(voluntary, Ordering::Release);
     sh.quit.store(true, Ordering::Release);
     if let Some(gp) = sh.gamepad.lock().unwrap().take() {
@@ -1611,6 +1576,7 @@ fn shutdown_session(rt: &tokio::runtime::Runtime, session: &ViewerSession, windo
         }
         final_ep.close_owned().await;
     });
+    sh.trace.record(|| tracing::info!(target: "shutdown", borrowed = final_ep.borrowed, "Rendering and playback stopped, connection cleanup complete"));
 }
 
 pub(super) fn render_error(sh: &Shared, e: anyhow::Error) {

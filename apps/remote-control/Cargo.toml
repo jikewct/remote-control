@@ -13,6 +13,9 @@ preview = ["desktop"]
 default = ["desktop", "wayland-host"]
 wayland-host = ["desktop", "dep:pipewire", "dep:ashpd", "dep:reis"]
 desktop = [
+    "dep:chrono",
+    "dep:tracing",
+    "dep:tracing-appender",
     "dep:egui",
     "dep:egui-winit",
     "dep:winit",
@@ -79,6 +82,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = { version = "0.11", optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"], optional = true }
+tracing = { version = "0.1", optional = true }
+tracing-appender = { version = "0.2", optional = true }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "ansi"] }
 
 [target.'cfg(unix)'.dependencies]

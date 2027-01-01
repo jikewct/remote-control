@@ -95,27 +95,39 @@ pub(super) fn parse_dial_reply(reply: &str) -> Option<DialPlan> {
     DialPlan::from_node(reply.strip_prefix("ok\t")?).ok()
 }
 
-/// How this window reaches the host, on either 线路.
+// 线路是否由节点维护，与运行时是谁创建的、是否有大厅窗口无关。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DialPlanSource {
+    Static,
+    Node,
+}
+
+// 节点提供线路并不代表它也托管端点。独立进程用自己的会话密钥创建端点，
+// 同进程窗口由节点按策略分配端点。两者互斥，避免出现既没有密钥也没有节点的状态。
+enum EndpointProvider {
+    Session(SecretKey),
+    #[cfg(windows)]
+    Shared { source: crate::lobby::ViewerSource, confirmed: bool },
+}
+
 pub(super) struct Link {
     id: EndpointId,
-    secret: Option<SecretKey>,
+    provider: EndpointProvider,
     primary: Vec<RelayUrl>,
-    #[cfg(windows)]
-    source: Option<crate::lobby::ViewerSource>,
-    #[cfg(windows)]
-    confirmed: bool,
     relays: net::Relays,
     addrs: Vec<SocketAddr>,
     via: Vec<RelayUrl>,
     /// Initial `--no-public` flag; node refreshes may never re-enable public relays.
     no_public: bool,
-    /// True only when lobby-launched (`--proof-stdin`); manual CLI invocations never
-    /// query or clobber their explicit `--addr`/`--no-public` from another local node.
-    pub(super) from_lobby: bool,
+    plan_source: DialPlanSource,
 }
 
 impl Link {
-    fn new(a: &ViewArgs, secret: Option<SecretKey>, proof: String, from_lobby: bool, primary: Option<Vec<RelayUrl>>) -> Result<Link> {
+    pub(super) fn uses_node(&self) -> bool {
+        self.plan_source == DialPlanSource::Node
+    }
+
+    fn new(a: &ViewArgs, provider: EndpointProvider, proof: String, plan_source: DialPlanSource) -> Result<Link> {
         let mut own = a.relay.clone();
         let mut theirs = a.via.clone();
         if a.no_public {
@@ -123,31 +135,28 @@ impl Link {
             theirs.retain(|u| net::public_index(u).is_none());
         }
         let mut via = theirs.clone();
-        // An empty lobby plan is authoritative (e.g. temporary LAN peers).
-        if via.is_empty() && !from_lobby {
+        // 节点返回空中转列表可能表示仅允许局域网连接。只有静态线路才补全默认中转。
+        if via.is_empty() && plan_source == DialPlanSource::Static {
             via = own.clone();
             if !a.no_public && via.is_empty() {
                 via = net::public_relays();
             }
         }
         let relays = net::Relays { own, public: !a.no_public, theirs, token: Some(proof), keep: false };
-        let primary = match primary {
-            Some(p) => p,
-            None => primary_snapshot(&a.key.clone().unwrap_or_else(net::default_key_path))?,
+        let primary = match &provider {
+            EndpointProvider::Session(_) => primary_snapshot(&a.key.clone().unwrap_or_else(net::default_key_path))?,
+            #[cfg(windows)]
+            EndpointProvider::Shared { source, .. } => source.primary_relays(),
         };
         Ok(Link {
             primary,
-            #[cfg(windows)]
-            source: None,
-            #[cfg(windows)]
-            confirmed: false,
             id: a.id,
-            secret,
+            provider,
             relays,
             addrs: a.addr.clone(),
             via,
             no_public: a.no_public,
-            from_lobby,
+            plan_source,
         })
     }
 
@@ -168,7 +177,7 @@ impl Link {
         let own = self.own_with_primary(primary);
         match (relay_only, own.is_empty()) {
             (false, _) => (self.addrs.clone(), self.via.clone()),
-            (true, true) if self.from_lobby || !self.relays.public => (Vec::new(), Vec::new()),
+            (true, true) if self.uses_node() || !self.relays.public => (Vec::new(), Vec::new()),
             // --relay-only without a self-hosted relay (tests): the relays it has.
             (true, true) => (Vec::new(), self.via.clone()),
             (true, false) => (Vec::new(), own),
@@ -247,7 +256,7 @@ impl Link {
         let own = self.own();
         match (relay_only, own.is_empty()) {
             (false, _) => self.relays.clone(),
-            (true, true) if self.from_lobby || !self.relays.public => net::Relays { public: false, theirs: Vec::new(), ..self.relays.clone() },
+            (true, true) if self.uses_node() || !self.relays.public => net::Relays { public: false, theirs: Vec::new(), ..self.relays.clone() },
             // --relay-only without a self-hosted relay (tests): the relays it has.
             (true, true) => self.relays.clone(),
             (true, false) => net::Relays { public: false, theirs: own, ..self.relays.clone() },
@@ -258,19 +267,23 @@ impl Link {
     /// always finds the direct paths and one without never does, so another
     /// 线路 is another endpoint.
     async fn open(&mut self, relay_only: bool) -> Result<crate::lobby::OutboundEndpoint> {
-        #[cfg_attr(not(windows), allow(unused_mut))]
-        let mut policy = self.endpoint_relays(relay_only);
-        #[cfg(windows)]
-        if let Some(source) = &self.source {
-            policy.token = None;
-            policy.theirs.retain(|url| net::public_index(url).is_none());
-            let endpoint = source.open(policy, self.primary.clone(), relay_only, self.confirmed).await?;
-            self.relays.token = Some(endpoint.proof.clone());
-            return Ok(endpoint);
+        let policy = self.endpoint_relays(relay_only);
+        match &self.provider {
+            EndpointProvider::Session(secret) => {
+                let endpoint = net::viewer_endpoint(secret.clone(), &policy, !relay_only, Some(self.primary.clone())).await?;
+                Ok(crate::lobby::OutboundEndpoint { endpoint, proof: self.proof(), borrowed: false, reused: false })
+            }
+            #[cfg(windows)]
+            EndpointProvider::Shared { source, confirmed } => {
+                // 节点按实际分配的端点签发证明，不能沿用切换线路前的令牌。
+                let mut policy = policy;
+                policy.token = None;
+                policy.theirs.retain(|url| net::public_index(url).is_none());
+                let endpoint = source.open(policy, self.primary.clone(), relay_only, *confirmed).await?;
+                self.relays.token = Some(endpoint.proof.clone());
+                Ok(endpoint)
+            }
         }
-        let key = self.secret.as_ref().expect("standalone viewer owns its key").clone();
-        let endpoint = net::viewer_endpoint(key, &policy, !relay_only, Some(self.primary.clone())).await?;
-        Ok(crate::lobby::OutboundEndpoint { endpoint, proof: self.proof(), borrowed: false, reused: false })
     }
 
     pub(super) fn proof(&self) -> String {
@@ -297,21 +310,25 @@ async fn dial_link(ep: &Endpoint, link: &mut Link, relay_only: bool, limit: Dura
     (outcome.result, outcome.funnel)
 }
 
-/// Named-pipe I/O is blocking; never run it on the control/media reader.
+// 初次查询、重连刷新、直连上报和分屏授权统一使用当前窗口的节点。
+// 嵌入式回调和进程内节点都不可用时，再通过本机 IPC 请求。
+pub(super) fn request_local_node(request: &str, wait: Duration) -> Result<String> {
+    #[cfg(feature = "embedded")]
+    if let Some(reply) = crate::embedded::viewer_reply(request) {
+        return reply;
+    }
+    #[cfg(windows)]
+    if let Some(source) = local().node.get() {
+        return source.local_reply(request);
+    }
+    crate::node::call_here_with_wait(request, wait)
+}
+
+// 管道请求会阻塞。运行中的会话在阻塞线程池中查询，避免占用控制流和媒体读取线程。
 async fn local_node_reply(req: String) -> Option<String> {
     tokio::time::timeout(
         Duration::from_millis(500),
-        tokio::task::spawn_blocking(crate::session_log::worker(move || {
-            #[cfg(feature = "embedded")]
-            if let Some(reply) = crate::embedded::viewer_reply(&req) {
-                return reply;
-            }
-            #[cfg(windows)]
-            if let Some(source) = local().node.get() {
-                return source.local_reply(&req);
-            }
-            crate::node::call_here_with_wait(&req, Duration::from_millis(250))
-        })),
+        tokio::task::spawn_blocking(crate::session_log::worker(move || request_local_node(&req, Duration::from_millis(250)))),
     )
     .await
     .ok()?
@@ -321,25 +338,23 @@ async fn local_node_reply(req: String) -> Option<String> {
 
 /// Read fresh candidates without changing the current endpoint's relay or pin map.
 async fn refresh_link_from_node(link: &mut Link) -> Result<bool> {
-    if !link.from_lobby {
+    if !link.uses_node() {
         return Ok(false);
     }
-    #[cfg(windows)]
-    let plan = if let Some(source) = &link.source { Some(source.plan(link.id).await?) } else { None };
-    #[cfg(not(windows))]
-    let plan: Option<DialPlan> = None;
-    let plan = match plan {
-        Some(plan) => plan,
-        None => {
+    let plan = match &mut link.provider {
+        #[cfg(windows)]
+        EndpointProvider::Shared { source, confirmed } => {
+            let plan = source.plan(link.id).await?;
+            // 计划更新只能撤销已有的复用资格，不能把未经确认的会话升级为已确认。
+            *confirmed &= source.confirms(&plan);
+            plan
+        }
+        EndpointProvider::Session(_) => {
             let Some(raw) = local_node_reply(format!("dial\t{}", link.id)).await else { return Ok(false) };
             parse_dial_reply(&raw).ok_or_else(|| anyhow!("invalid refreshed dial plan"))?
         }
     };
     let before = link.relays.clone();
-    #[cfg(windows)]
-    {
-        link.confirmed &= link.source.as_ref().is_some_and(|source| source.confirms(&plan));
-    }
     link.merge_dial(plan);
     Ok(before != link.relays)
 }
@@ -351,241 +366,304 @@ fn prune_replaced_wan(addrs: &mut Vec<SocketAddr>, tried: &[SocketAddr]) {
     addrs.retain(|a| net::is_lan(a.ip()) || !tried.contains(a) || !fresh.iter().any(|b| b.ip() == a.ip() && b.port() != a.port()));
 }
 
-#[cfg(windows)]
-pub(super) enum InitialGpu {
-    Ready(Option<super::decode::SelectedGpu>),
-    H264(std::thread::JoinHandle<Result<super::decode::SelectedGpu>>),
-}
-
-#[cfg(windows)]
-impl InitialGpu {
-    pub(super) fn take(self) -> Option<super::decode::SelectedGpu> {
-        match self {
-            Self::Ready(selected) => selected,
-            Self::H264(worker) => worker.join().ok().and_then(Result::ok),
-        }
-    }
-}
-
-#[cfg(windows)]
-pub(super) struct EarlyWindow {
-    pub window: window::ViewerWindowHandle,
-    pub state: Arc<WindowState>,
-    pub epoch: Instant,
-    pub tx: mpsc::UnboundedSender<StampedMsg>,
-    pub rx: mpsc::UnboundedReceiver<StampedMsg>,
-    pub render: super::decode::EarlyRender,
-}
-
-#[cfg(windows)]
-struct EarlyDialDone {
+// 启动入口只负责提供运行时、可拨号的身份和窗口宿主。运行时由调用者持有，
+// 因此独立进程会在整个会话结束后释放它，大厅则继续为其他窗口提供服务。
+struct ViewerEnvironment<'a> {
+    trace: ViewerTrace,
+    runtime: &'a tokio::runtime::Runtime,
+    started_at: Instant,
     link: Link,
-    lease: crate::lobby::OutboundEndpoint,
-    relay_only: bool,
-    init_addrs: Vec<SocketAddr>,
-    dial_start: Instant,
-    first: net::DialResult,
-    funnel: net::DialFunnel,
+    issuer: Option<EndpointId>,
+    #[cfg(windows)]
+    launch: Option<LobbyLaunch>,
 }
 
 #[cfg(windows)]
-struct EarlyDial {
-    task: tokio::task::JoinHandle<Result<EarlyDialDone>>,
+pub(super) fn run_lobby_viewer(args: &ViewArgs, launch: LobbyLaunch, trace: ViewerTrace) -> Result<()> {
+    // 大厅已查过线路。仅在计划和实际使用的策略一致时才允许复用预热端点。
+    let source = launch.source.clone();
+    let plan = &launch.plan;
+    let provider = EndpointProvider::Shared { source: source.clone(), confirmed: source.confirms(plan) };
+    let mut link = Link::new(args, provider, String::new(), DialPlanSource::Node)?;
+    if let EndpointProvider::Shared { confirmed, .. } = &mut link.provider {
+        *confirmed &= plan.own == link.relays.own && plan.via == link.via && plan.public == link.relays.public;
+        trace.record(|| tracing::info!(target: "runtime", plan_confirmed = *confirmed, "Using lobby runtime and connection plan"));
+    }
+    let environment = ViewerEnvironment {
+        trace,
+        runtime: source.runtime(),
+        started_at: launch.click_at,
+        link,
+        issuer: Some(source.device()),
+        launch: Some(launch),
+    };
+    prepare_and_run_viewer(args, environment)
 }
 
-#[cfg(windows)]
-impl Drop for EarlyDial {
-    fn drop(&mut self) {
-        self.task.abort();
+// 嵌入式入口和标准输入启动的子窗口已经带有节点计划，不能再次申请凭据或覆盖线路。
+// 原生 CLI 只有未明确指定密钥、地址和中转时才尝试自动发现本地节点。
+fn needs_node_discovery(args: &ViewArgs) -> bool {
+    !args.standalone
+        && !args.proof_stdin
+        && !args.private_display
+        && args.key.is_none()
+        && args.addr.is_empty()
+        && args.via.is_empty()
+        && args.relay.is_empty()
+}
+
+// 使用与大厅相同的 dial-proof 请求。私钥只留在本进程，本机节点仅签发临时公钥并返回线路。
+// 返回 None 表示没有可用的 IPC 服务，此时才允许回到本地密钥和静态配置。
+fn discover_node_link(args: &mut ViewArgs, request: impl FnOnce(&str) -> Result<String>) -> Result<Option<(Link, EndpointId)>> {
+    if !needs_node_discovery(args) {
+        return Ok(None);
+    }
+    let secret = SecretKey::generate();
+    let reply = match request(&format!("dial-proof\t{}\t{}", args.id, secret.public())) {
+        Ok(reply) => reply,
+        #[cfg(windows)]
+        Err(error) if error.is::<crate::pipe::Connected>() => return Err(error),
+        Err(_) => return Ok(None),
+    };
+    // 不能把拒绝、损坏的计划或签给别的会话的证明当成节点离线。
+    let body = reply.strip_prefix("ok\t").ok_or_else(|| anyhow!("local node did not issue a dial plan"))?;
+    let (proof, plan, issuer) = crate::lobby::dial_proof_reply(body, secret.public())?;
+    args.apply_dial_plan(DialPlan::from_node(plan)?);
+    let link = Link::new(args, EndpointProvider::Session(secret), proof.to_owned(), DialPlanSource::Node)?;
+    Ok(Some((link, issuer)))
+}
+
+fn prepare_process_link(args: &mut ViewArgs, trace: &ViewerTrace) -> Result<(Link, Option<EndpointId>)> {
+    let supplied_plan = args.proof_stdin;
+    #[cfg(feature = "embedded")]
+    let supplied_plan = supplied_plan || crate::embedded::viewer_key().is_some();
+    if !supplied_plan && needs_node_discovery(args) {
+        trace.record(|| tracing::debug!(target: "node", "Requesting routes and session proof over local IPC"));
+        let request = |request: &str| request_local_node(request, Duration::from_millis(250));
+        if let Some((link, issuer)) = discover_node_link(args, request)? {
+            trace.record(|| tracing::info!(target: "node", "Local node issued session proof"));
+            return Ok((link, Some(issuer)));
+        }
+        trace.record(|| tracing::warn!(target: "node", "Local node unavailable, using local key and static routes"));
+    }
+    // 分离窗口还可能从标准输入取得私有授权，必须先读授权再读会话凭据。
+    let (secret, proof) = session_key(args)?;
+    let issuer = if args.proof_stdin && args.display.is_none() {
+        anyhow::ensure!(!proof.is_empty(), "missing lobby session proof");
+        Some(crate::ident::identify(secret.public(), &proof)?)
+    } else {
+        None
+    };
+    let plan_source = if supplied_plan { DialPlanSource::Node } else { DialPlanSource::Static };
+    Ok((Link::new(args, EndpointProvider::Session(secret), proof, plan_source)?, issuer))
+}
+
+pub(super) fn run_process_viewer(mut args: ViewArgs, trace: ViewerTrace) -> Result<()> {
+    let started_at = Instant::now();
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()
+        .inspect_err(|e| trace.record(|| tracing::error!(target: "runtime", kind = ?e.kind(), "Failed to create runtime")))?;
+    trace.record(|| tracing::info!(target: "runtime", workers = 2, elapsed_ms = started_at.elapsed().as_millis(), "Standalone runtime initialized"));
+    let preparing = Instant::now();
+    let (link, issuer) = prepare_process_link(&mut args, &trace).inspect_err(|e| trace.failure("credentials_or_plan", e))?;
+    trace.record(|| tracing::info!(target: "node", plan = ?link.plan_source, elapsed_ms = preparing.elapsed().as_millis(), "Session credentials and routes ready"));
+    let environment = ViewerEnvironment {
+        trace,
+        runtime: &runtime,
+        started_at,
+        link,
+        issuer,
+        #[cfg(windows)]
+        launch: None,
+    };
+    prepare_and_run_viewer(&args, environment)
+}
+
+// 窗口和控制写任务必须使用同一队列和时钟。即使握手前已经有输入，
+// 建连后仍能按原时间戳判断消息是否过期，重连时也无需换队列。
+pub(super) struct ViewerInput {
+    pub control: CtrlTx,
+    pub receiver: mpsc::UnboundedReceiver<StampedMsg>,
+    pub epoch: Instant,
+}
+
+// Windows 的窗口和渲染线程在拨号时启动。其他平台先保存标题，
+// 等握手返回真实尺寸后，由运行事件循环的主线程创建原生窗口。
+pub(super) struct ViewerPresentation {
+    #[cfg(windows)]
+    pub viewer: window::ViewerWindowHandle,
+    #[cfg(windows)]
+    pub state: Arc<WindowState>,
+    #[cfg(windows)]
+    pub renderer: super::decode::PreparedRenderer,
+    #[cfg(not(windows))]
+    pub title: String,
+}
+
+struct ViewerResources {
+    trace: ViewerTrace,
+    started_at: Instant,
+    settings: InitialDisplaySettings,
+    input: ViewerInput,
+    display: PreparedDisplay,
+}
+
+struct PreparedDisplay {
+    presentation: ViewerPresentation,
+    #[cfg(not(windows))]
+    decoder: std::thread::JoinHandle<Result<u8>>,
+}
+
+impl PreparedDisplay {
+    // 只在组装 Hello 时等待能力。Windows 直接向将要显示画面的渲染线程取结果。
+    fn resolve_decoder(self, timing: &mut InitialDial) -> (ViewerPresentation, Result<u8>) {
+        #[cfg(windows)]
+        {
+            let mut presentation = self.presentation;
+            let (caps, waited) = presentation.renderer.caps();
+            timing.capability_wait = waited;
+            (presentation, caps)
+        }
+        #[cfg(not(windows))]
+        {
+            let wait_at = Instant::now();
+            let waiting = !self.decoder.is_finished();
+            let caps = self.decoder.join().unwrap_or_else(|_| Err(anyhow!("HEVC probe panicked")));
+            if waiting {
+                timing.capability_wait = wait_at.elapsed();
+            }
+            (self.presentation, caps)
+        }
     }
 }
 
-#[cfg(windows)]
-pub(super) fn run_windows(a: &ViewArgs, launch: Option<LobbyLaunch>) -> Result<()> {
-    let Some(launch) = launch else {
-        return run_core(a, None);
-    };
-    let LobbyLaunch { source, plan, click_at, report, register, gpu_cache } = launch;
-    let id = a.id.to_string();
-    // Start endpoint bind + initial QUIC dial concurrently with Win32 window creation.
-    let mut early_link = Link::new(a, None, String::new(), true, Some(source.primary_relays()))?;
-    early_link.confirmed =
-        source.confirms(&plan) && plan.own == early_link.relays.own && plan.via == early_link.via && plan.public == early_link.relays.public;
-    early_link.source = Some(source.clone());
-    let early_relay_only = a.relay_only || (!early_link.own().is_empty() && crate::quality::saved(&id).relay_only);
-    let early_limit = if early_relay_only && !a.relay_only && !early_link.testing_relay() { RELAY_TRY } else { Duration::from_secs(15) };
-    let early_dial = EarlyDial {
-        task: source.runtime().spawn(crate::session_log::task(async move {
-            let bind_start = Instant::now();
-            let lease = early_link.open(early_relay_only).await?;
-            let ep = lease.endpoint.clone();
-            log!("viewer startup: endpoint creation {} ms", bind_start.elapsed().as_millis());
-            let init_parts = early_link.dial_parts(early_relay_only);
-            log!(
-                "initial dial ({}): {} direct addr(s), {} relay(s)",
-                if early_relay_only { "relay-only" } else { "auto" },
-                init_parts.0.len(),
-                init_parts.1.len()
-            );
-            let dial_start = Instant::now();
-            let (first, funnel) = dial_link(&ep, &mut early_link, early_relay_only, early_limit).await;
-            Ok(EarlyDialDone { link: early_link, lease, relay_only: early_relay_only, init_addrs: init_parts.0, dial_start, first, funnel })
-        })),
-    };
+fn prepare_and_run_viewer(args: &ViewArgs, environment: ViewerEnvironment<'_>) -> Result<()> {
+    // 启动首拨后立即准备本地资源。窗口注册失败、创建失败或用户提前关闭都会撤销这一次拨号。
+    let runtime = environment.runtime;
+    let started_at = environment.started_at;
+    let trace = environment.trace;
+    trace.record(|| tracing::debug!(target: "session", view_only = args.view_only, detached = args.display.is_some(), "Preparing input queue and display resources"));
+    let dial = start_initial_dial(runtime, args, environment.link, trace.clone());
+    let title = args.name.clone().unwrap_or_else(|| args.id.fmt_short().to_string());
+    #[cfg(windows)]
+    let quality = crate::quality::QualitySession::new(&args.id.to_string(), args.fps, args.mbps);
+    #[cfg(not(windows))]
+    let quality = crate::quality::current();
     let epoch = Instant::now();
-    let (tx, rx) = mpsc::unbounded_channel();
-    let quality = crate::quality::QualitySession::new(&id, a.fps, a.mbps);
-    let state = WindowState::new(CtrlTx::with_scroll(tx.clone(), epoch, quality.invert_scroll_flag()), (0, 0), !a.view_only, a.hook_test);
-    let title = a.name.clone().unwrap_or_else(|| a.id.fmt_short().to_string());
-    let key = a.key.clone().unwrap_or_else(net::default_key_path);
-    let window = window::create_instance(state.clone(), quality, crate::audio::config::AudioSession::new(&id), &title, (960, 540), false, || {
+    let (sender, receiver) = mpsc::unbounded_channel();
+    let control = CtrlTx::with_scroll(sender, epoch, quality.invert_scroll_flag());
+    #[cfg(windows)]
+    let window_control = control.clone();
+    let input = ViewerInput { control, receiver, epoch };
+
+    // 以下操作都要在对应窗口的上下文中执行，确保配置、日志和派生任务归属同一会话。
+    let run = |presentation: ViewerPresentation| {
+        crate::term::set_session(args.id, &title);
+        emit_event(ViewEvent::Connecting);
+        configure_viewer_window(args, environment.issuer).inspect_err(|e| trace.failure("window_config", e))?;
+        let settings = prepare_initial_display_settings(args);
+        let display = PreparedDisplay {
+            presentation,
+            #[cfg(not(windows))]
+            decoder: std::thread::spawn(crate::session_log::worker(|| {
+                let _ = CAN_HEVC444;
+                render::hevc_caps()
+            })),
+        };
+        trace.record(|| tracing::info!(target: "window", window_thread = cfg!(windows), "Input queue ready, decoder probe started"));
+        run_core(args, dial, ViewerResources { trace: trace.clone(), started_at, settings, input, display })
+    };
+    #[cfg(windows)]
+    {
+        run_with_viewer_window(args, environment.launch, &title, quality, window_control, &trace, run)
+    }
+    #[cfg(not(windows))]
+    run(ViewerPresentation { title: title.clone() })
+}
+
+#[cfg(windows)]
+fn run_with_viewer_window(
+    args: &ViewArgs,
+    launch: Option<LobbyLaunch>,
+    title: &str,
+    quality: Arc<crate::quality::QualitySession>,
+    control: CtrlTx,
+    trace: &ViewerTrace,
+    run: impl FnOnce(ViewerPresentation) -> Result<()>,
+) -> Result<()> {
+    let state = WindowState::new(control, (0, 0), !args.view_only, args.hook_test);
+    let key = args.key.clone().unwrap_or_else(net::default_key_path);
+    // 大厅窗口彼此隔离。独立进程沿用父进程退出监听器所操作的默认窗口。
+    let instance = if launch.is_some() { window::new_instance() } else { window::current_instance() };
+    let audio = crate::audio::config::AudioSession::new(&args.id.to_string());
+    let viewer = window::create_instance(instance, state.clone(), quality, audio, title, (960, 540), false, || {
         window::init_hotkeys(&key);
-        window::set_parent(a.parent.unwrap_or_default());
-        if let Some(display) = &a.display {
-            window::set_detached(display);
+        bind_window_display(args);
+        if let Some(launch) = &launch {
+            let _ = local().node.set(launch.source.clone());
+            let _ = local().report.set(launch.report.clone());
         }
-        let local = local();
-        let _ = local.node.set(source.clone());
-        let _ = local.report.set(report);
-    })?;
-    struct OnExit(window::ViewerWindowHandle);
-    impl Drop for OnExit {
+    }).inspect_err(|e| trace.failure("window_create", e))?;
+    // 从创建成功开始兜底关闭窗口，包括注册被拒、GPU 初始化失败和握手中断。
+    struct CloseWindow(window::ViewerWindowHandle);
+    impl Drop for CloseWindow {
         fn drop(&mut self) {
             self.0.close();
         }
     }
-    let _guard = OnExit(window.clone());
-    if !register(window.clone()) {
-        return Ok(());
-    }
-    window.with(|| {
-        let render = super::decode::EarlyRender::start(window.clone(), a.hevc_caps, gpu_cache)?;
-        run_core(a, Some((source, click_at, EarlyWindow { window: window.clone(), state, epoch, tx, rx, render }, early_dial)))
+    let _guard = CloseWindow(viewer.clone());
+    let gpu_cache = if let Some(launch) = launch {
+        if !(launch.register)(viewer.clone()) {
+            trace.record(|| tracing::info!(target: "window", "Lobby cancelled window registration, stopping connection"));
+            return Ok(());
+        }
+        launch.gpu_cache
+    } else {
+        None
+    };
+    viewer.with(|| {
+        let renderer = super::decode::PreparedRenderer::start(viewer.clone(), args.hevc_caps, gpu_cache)
+            .inspect_err(|e| trace.failure("renderer_start", e))?;
+        run(ViewerPresentation { viewer: viewer.clone(), state, renderer })
     })
 }
 
-pub(super) fn run_inner(a: &ViewArgs) -> Result<()> {
-    #[cfg(windows)]
-    {
-        run_windows(a, None)
-    }
-    #[cfg(not(windows))]
-    {
-        run_core(a)
-    }
-}
-
-// 负责从启动到首次 QUIC 建连，并发出桌面 Hello。后续等待主机响应、切换线路和断线重连
-// 都由 run_connected 管理，直到窗口退出才返回这里释放拨号资源。
-fn run_core(a: &ViewArgs, #[cfg(windows)] input: Option<(crate::lobby::ViewerSource, Instant, EarlyWindow, EarlyDial)>) -> Result<()> {
-    // 大厅运行时须存活到租约释放。独立启动时由当前调用持有运行时。
-    #[cfg(windows)]
-    let runtime_source;
-    let owned_runtime;
-    #[cfg(windows)]
-    let (runtime, issuer, started_at, early_window, early_dial) = match input {
-        Some((source, clicked_at, window, dial)) => {
-            // 大厅在用户点击时就启动了窗口和拨号。保留 source 的所有权，使下面借用的运行时一直有效。
-            // 用点击时间作为启动计时起点，把进入 run_core 之前的窗口创建时间也算进去。
-            runtime_source = source;
-            (runtime_source.runtime(), Some(runtime_source.device()), clicked_at, Some(window), Some(dial))
-        }
-        None => {
-            // Windows 独立启动没有提前创建的窗口或拨号任务，运行时建好后再开始计时。
-            owned_runtime = build_viewer_runtime()?;
-            (&owned_runtime, None, Instant::now(), None, None)
-        }
-    };
-    // 其他平台也使用独立运行时。issuer 为 None，仍可能从标准输入收到大厅签发的凭据。
-    #[cfg(not(windows))]
-    let (runtime, issuer, started_at) = {
-        owned_runtime = build_viewer_runtime()?;
-        (&owned_runtime, None, Instant::now())
-    };
-
-    // 先确定身份再配置窗口，因为主窗口需要为以后分离出的窗口保存签发者信息。
-    let credentials = prepare_session_credentials(a, started_at, issuer)?;
-    configure_viewer_window(a, &credentials)?;
-    // 先读取设备共享的画质和屏幕设置，再启动耗时的解码探测。这里只拿到探测任务，暂不等待。
-    let display_settings = prepare_initial_display_settings(a, issuer.is_some());
-    let decoder = start_decoder_probe(
-        a,
-        #[cfg(windows)]
-        early_window,
-    );
-    // 接收大厅的首拨结果，或在当前窗口发起首拨。即使未连通，也要保留拨号状态供后续恢复。
-    let (mut lease, attempt) = obtain_initial_dial(
-        runtime,
-        a,
-        credentials,
-        #[cfg(windows)]
-        early_dial,
-    )?;
-
-    // 即使恢复拨号或发送 Hello 失败，也要释放首拨阶段最后使用的租约。
-    // 会话内切换后的活动端点由 run_connected 收尾。
-    let result = finish_dial_and_run_session(runtime, a, started_at, &mut lease, attempt, display_settings, decoder);
-    // 上面先保存 Result，避免用 ? 提前退出。close_owned 只关闭自建端点，借用的大厅端点继续保留。
+// 连接核心只消费已启动的首拨和窗口资源。所有入口共用重试、Hello、会话运行及释放顺序。
+fn run_core(args: &ViewArgs, dial: InitialDialTask<'_>, resources: ViewerResources) -> Result<()> {
+    let runtime = dial.runtime;
+    let trace = resources.trace.clone();
+    let (mut lease, attempt) = dial.wait().inspect_err(|e| trace.failure("initial_dial_task", e))?;
+    // 先保存结果，保证恢复拨号、握手或会话失败时也能释放自建端点。借用的端点留给其他窗口。
+    let result = finish_dial_and_run_session(runtime, args, &mut lease, attempt, resources);
+    let cleanup = Instant::now();
     runtime.block_on(lease.close_owned());
+    trace.record(|| tracing::info!(target: "shutdown", borrowed = lease.borrowed, elapsed_ms = cleanup.elapsed().as_millis(), "Endpoint lease cleanup complete"));
     result
 }
 
-// 独立窗口从同步入口用 block_on 驱动异步操作。两个工作线程负责调度任务，enable_all 启用 I/O 和定时器。
-fn build_viewer_runtime() -> Result<tokio::runtime::Runtime> {
-    Ok(tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?)
-}
-
-// 窗口初始化只借用凭据，随后由首拨流程接管。进程内大厅的密钥和证明由提前启动的 Link 管理。
-struct SessionCredentials {
-    secret: Option<SecretKey>,
-    proof: String,
-    // issuer 只记录进程内大厅的设备身份。from_lobby 还包括可向本地节点刷新线路的其他启动方式。
-    issuer: Option<EndpointId>,
-    from_lobby: bool,
-    // 记录凭据就绪时刻，用来单独统计创建端点前的准备耗时。
-    ready_at: Instant,
-}
-
-// 登记当前会话，通知界面进入连接状态，并按启动来源确定凭据的获取方式。
-fn prepare_session_credentials(args: &ViewArgs, started_at: Instant, issuer: Option<EndpointId>) -> Result<SessionCredentials> {
-    // 日志优先显示设备名称，未指定名称时退回到短设备 ID。此时还没有建立 QUIC 连接。
-    crate::term::set_session(args.id, &args.name.clone().unwrap_or_else(|| args.id.fmt_short().to_string()));
-    emit_event(ViewEvent::Connecting);
-    // 标准输入和嵌入式凭据也可使用大厅线路，只有进程内大厅已替窗口准备好密钥。
-    let from_lobby = issuer.is_some() || args.proof_stdin;
-    #[cfg(feature = "embedded")]
-    let from_lobby = from_lobby || crate::embedded::viewer_key().is_some();
-    let (secret, proof) = if issuer.is_some() {
-        // 大厅的首拨任务会返回带证明的 Link，这里无需再读标准输入或生成另一套密钥。
-        (None, String::new())
-    } else {
-        // 按参数读取分离窗口授权和标准输入凭据，或用本机设备密钥签发新的会话证明。
-        let (key, proof) = session_key(args)?;
-        (Some(key), proof)
-    };
-    let ready_at = Instant::now();
-    log!("viewer startup: session credentials ready at {} ms", started_at.elapsed().as_millis());
-    Ok(SessionCredentials { secret, proof, issuer, from_lobby, ready_at })
+fn bind_window_display(args: &ViewArgs) {
+    window::set_parent(args.parent.unwrap_or_default());
+    if let Some(display) = &args.display {
+        window::set_detached(display);
+    }
 }
 
 // 区分当前窗口要绑定的屏幕和主窗口要保存的分离参数，确保后续窗口沿用相同的连接策略。
-fn configure_viewer_window(args: &ViewArgs, credentials: &SessionCredentials) -> Result<()> {
-    let SessionCredentials { secret, proof, issuer, .. } = credentials;
+fn configure_viewer_window(args: &ViewArgs, issuer: Option<EndpointId>) -> Result<()> {
     // 分离窗口接收主窗口传来的状态并绑定指定屏幕。主窗口保存 DetachSpec，
     // 供后续创建分离窗口时沿用设备、线路、权限和大厅签发者信息。
     if args.popout_pipe {
         crate::popout_link::start_reader()?;
     }
-    // 没有传入父窗口时用 0 表示无父窗口。屏幕绑定要早于 hello_vdisplay 读取固定屏幕。
-    window::set_parent(args.parent.unwrap_or(0));
-    if let Some(display) = args.display.clone() {
-        window::set_detached(&display);
-    } else {
+    // Windows 必须在原生窗口创建前完成绑定，其他平台在此绑定即可。
+    #[cfg(not(windows))]
+    bind_window_display(args);
+    if args.display.is_none() {
         // 只在首次设置时保存参数。这里记录的是启动配置，实际端点和连接由每次拨号单独管理。
         let _ = local().spec.set(Arc::new(DetachSpec {
             #[cfg(windows)]
             caps: Default::default(),
             device: args.id.to_string(),
+            device_code: args.device_code.clone(),
             key: args.key.clone().unwrap_or_else(net::default_key_path),
             // 保留直连地址、对端和本端中转列表，以及禁用公共中转、强制中转等限制。
             addr: args.addr.clone(),
@@ -595,17 +673,7 @@ fn configure_viewer_window(args: &ViewArgs, credentials: &SessionCredentials) ->
             relay_only: args.relay_only,
             read_only: args.view_only,
             // 进程内大厅直接提供签发者。通过标准输入启动时，需用会话公钥和证明识别签发者。
-            lobby_issuer: if issuer.is_some() {
-                *issuer
-            } else if args.proof_stdin {
-                // 此分支没有进程内签发者，prepare_session_credentials 已通过 session_key 取得密钥。
-                if proof.is_empty() {
-                    bail!("missing lobby session proof")
-                }
-                Some(crate::ident::identify(secret.as_ref().unwrap().public(), proof)?)
-            } else {
-                None
-            },
+            lobby_issuer: issuer,
         }));
     }
     Ok(())
@@ -619,16 +687,13 @@ struct InitialDisplaySettings {
 }
 
 // 按设备初始化共享配置，再读取首次握手所需的画质和屏幕。
-fn prepare_initial_display_settings(args: &ViewArgs, in_process: bool) -> InitialDisplaySettings {
+fn prepare_initial_display_settings(args: &ViewArgs) -> InitialDisplaySettings {
     // 每个窗口都跟随同一设备的画质选择。
     let id = args.id.to_string();
-    // 进程内大厅已做过初始化。独立启动时，Windows 读取画质配置，只有主窗口启动音频配置。
-    if !in_process {
-        #[cfg(windows)]
-        crate::quality::start(&id, args.fps, args.mbps, true);
-        if args.display.is_none() {
-            crate::audio::config::start(&id);
-        }
+    // Windows 创建窗口时已绑定独立的音频会话。其他平台由主窗口加载音频设置。
+    #[cfg(not(windows))]
+    if args.display.is_none() {
+        crate::audio::config::start(&id);
     }
     // 主窗口和分离窗口都监听同一设备的配置变化，避免各窗口独立维护画质。
     crate::quality::follow_shared(id.clone());
@@ -639,47 +704,6 @@ fn prepare_initial_display_settings(args: &ViewArgs, in_process: bool) -> Initia
     let display = hello_vdisplay(&id, args.view_only, false);
     let restore = if primary { crate::quality::restore_vdisplays(&id, args.view_only) } else { Vec::new() };
     InitialDisplaySettings { quality, display, restore }
-}
-
-// Windows 有两种解码准备方式。Early 持有已运行的窗口，Probing 持有独立启动的后台任务。
-#[cfg(windows)]
-enum DecoderProbe {
-    Early(EarlyWindow),
-    Probing { worker: std::thread::JoinHandle<Result<super::decode::SelectedGpu>>, h264_only: bool, precompile: std::thread::JoinHandle<()> },
-}
-
-// 其他平台由渲染后端返回 HEVC 能力位，无需向会话传递 Windows GPU 对象。
-#[cfg(not(windows))]
-type DecoderProbe = std::thread::JoinHandle<Result<u8>>;
-
-// 让解码探测和着色器预编译与拨号并行。大厅窗口已有自己的渲染线程。
-fn start_decoder_probe(_args: &ViewArgs, #[cfg(windows)] early_window: Option<EarlyWindow>) -> DecoderProbe {
-    #[cfg(windows)]
-    {
-        // 复用大厅窗口的渲染线程，避免重复选择 GPU。连通后再向该线程读取能力。
-        if let Some(window) = early_window {
-            return DecoderProbe::Early(window);
-        }
-        let limit = _args.hevc_caps;
-        // 在工作线程内初始化 Media Foundation，再按用户给定的能力上限选择 GPU。
-        let worker = std::thread::spawn(crate::session_log::worker(move || {
-            mf::init_thread()?;
-            super::decode::select_gpu(limit, None, &[])
-        }));
-        DecoderProbe::Probing {
-            worker,
-            // 明确禁用 HEVC 时，握手可以跳过等待 GPU 的步骤。没有指定上限时仍要探测。
-            h264_only: limit.is_some_and(|caps| normalize_hevc_caps(caps) == 0),
-            // 着色器预编译与 GPU 选择并行，任务句柄随会话交给渲染端。
-            precompile: std::thread::spawn(crate::session_log::worker(crate::torgb::precompile)),
-        }
-    }
-    // 在独立线程查询本机渲染后端，避免能力探测推迟网络拨号。
-    #[cfg(not(windows))]
-    std::thread::spawn(crate::session_log::worker(|| {
-        let _ = CAN_HEVC444;
-        render::hevc_caps()
-    }))
 }
 
 // 首拨和恢复拨号共用的状态。重试会更新线路、结果和统计，但保留首拨时间和原始地址用于比较。
@@ -694,51 +718,69 @@ struct DialAttempt {
     funnel: net::DialFunnel,
 }
 
-// 统一返回端点租约和拨号状态。外层 Result 处理窗口关闭、任务异常和端点创建失败，
-// 网络未连通则保留在 DialAttempt.outcome 中，让调用方决定能否重试。
-fn obtain_initial_dial(
-    runtime: &tokio::runtime::Runtime,
-    args: &ViewArgs,
-    credentials: SessionCredentials,
-    #[cfg(windows)] early_dial: Option<EarlyDial>,
-) -> Result<(crate::lobby::OutboundEndpoint, DialAttempt)> {
-    // 等待大厅首拨时仍响应窗口关闭。任务失败和拨号未连通分开处理。
-    #[cfg(windows)]
-    if let Some(mut dial) = early_dial {
-        // while_open 先处理窗口关闭，再检查 Tokio 任务是否正常结束，最后解开任务内部的 Result。
-        let done = runtime.block_on(while_open(None, &mut dial.task))?.map_err(|e| anyhow!("initial dial task failed: {e}"))??;
-        // 沿用大厅发起拨号时的地址和时间，避免重复拨号或漏算窗口创建期间的网络耗时。
-        return Ok((
-            done.lease,
-            DialAttempt {
-                link: done.link,
-                relay_only: done.relay_only,
-                tried_addrs: done.init_addrs,
-                started_at: done.dial_start,
-                outcome: done.first,
-                funnel: done.funnel,
-            },
-        ));
-    }
+type InitialDialResult = Result<(crate::lobby::OutboundEndpoint, DialAttempt)>;
 
-    let SessionCredentials { secret, proof, from_lobby, ready_at, .. } = credentials;
-    // 进程内大厅总是随窗口传入首拨任务，走到这里的是独立启动的窗口。
-    let mut link = Link::new(args, secret, proof, from_lobby, None)?;
-    // 命令行强制中转优先。只有本端有可用中转时，才采用该设备上次保存的只走中转偏好。
+// 同步窗口线程持有首拨任务。正常接管结果后由 run_core 释放租约，
+// 窗口提前退出则由 Drop 通知任务停止，并回收可能已完成的结果。
+struct InitialDialTask<'a> {
+    runtime: &'a tokio::runtime::Runtime,
+    task: tokio::task::JoinHandle<InitialDialResult>,
+    cancel: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl InitialDialTask<'_> {
+    fn wait(mut self) -> InitialDialResult {
+        // while_open 返回取消错误时保留 cancel。任务已返回时必须先解除清理，避免重复等待。
+        let result = self.runtime.block_on(while_open(None, &mut self.task))?;
+        self.cancel.take();
+        result.map_err(|e| anyhow!("initial dial task failed: {e}"))?
+    }
+}
+
+impl Drop for InitialDialTask<'_> {
+    fn drop(&mut self) {
+        let Some(cancel) = self.cancel.take() else { return };
+        let _ = cancel.send(());
+        // 如果拨号恰好先完成，任务已交出租约，由当前线程补做清理。
+        if let Ok(Ok((lease, _))) = self.runtime.block_on(&mut self.task) {
+            self.runtime.block_on(lease.close_owned());
+        }
+    }
+}
+
+fn start_initial_dial<'a>(runtime: &'a tokio::runtime::Runtime, args: &ViewArgs, mut link: Link, trace: ViewerTrace) -> InitialDialTask<'a> {
+    // 显式强制中转优先。只有来自保存偏好的中转模式允许在短超时后退回自动线路。
     let relay_only = args.relay_only || (!link.own().is_empty() && crate::quality::saved(&args.id.to_string()).relay_only);
-    // 分别统计凭据就绪到开始绑定、开始绑定到端点可用的耗时。等待期间窗口关闭可取消操作。
-    let bind_start = Instant::now();
-    let lease = runtime.block_on(while_open(None, crate::session_log::task(link.open(relay_only))))??;
-    log!("viewer startup: setup {} ms, endpoint creation {} ms", bind_start.duration_since(ready_at).as_millis(), bind_start.elapsed().as_millis());
-    // 只有保存的中转偏好允许失败后退回自动线路，因此为它设置较短的首拨超时。
-    let first_limit = if relay_only && !args.relay_only && !link.testing_relay() { RELAY_TRY } else { Duration::from_secs(15) };
-    // 按本轮策略筛选直连地址和中转，日志中的数量反映实际交给拨号流程的候选集合。
-    let (tried_addrs, relays) = link.dial_parts(relay_only);
-    log!("initial dial ({}): {} direct addr(s), {} relay(s)", if relay_only { "relay-only" } else { "auto" }, tried_addrs.len(), relays.len());
-    // 从真正开始拨号时计时，排除前面的配置读取和端点创建。
-    let started_at = Instant::now();
-    let (outcome, funnel) = runtime.block_on(while_open(None, dial_link(&lease.endpoint, &mut link, relay_only, first_limit)))?;
-    Ok((lease, DialAttempt { link, relay_only, tried_addrs, started_at, outcome, funnel }))
+    let limit = if relay_only && !args.relay_only && !link.testing_relay() { RELAY_TRY } else { Duration::from_secs(15) };
+    let (cancel, mut cancelled) = tokio::sync::oneshot::channel();
+    let task = runtime.spawn(crate::session_log::task(async move {
+        // 绑定和拨号都可取消。获得租约之后，取消路径也必须区分自建端点和借用端点。
+        let bind_start = Instant::now();
+        trace.record(|| tracing::debug!(target: "dial", relay_only, "Preparing dial endpoint"));
+        let lease = tokio::select! {
+            _ = &mut cancelled => bail!("viewer closed"),
+            lease = link.open(relay_only) => lease?,
+        };
+        trace.record(|| tracing::info!(target: "dial", reused = lease.reused, borrowed = lease.borrowed,
+            elapsed_ms = bind_start.elapsed().as_millis(), "Endpoint ready"));
+        log!("viewer startup: endpoint creation {} ms", bind_start.elapsed().as_millis());
+        // 先保存地址快照，拨号内部可能移除失败的候选，恢复时仍需比较新旧端口。
+        let (tried_addrs, relays) = link.dial_parts(relay_only);
+        trace.record(|| tracing::info!(target: "dial", relay_only, direct_count = tried_addrs.len(), relay_count = relays.len(),
+            timeout_ms = limit.as_millis(), "Starting initial dial"));
+        log!("initial dial ({}): {} direct addr(s), {} relay(s)", if relay_only { "relay-only" } else { "auto" }, tried_addrs.len(), relays.len());
+        let started_at = Instant::now();
+        let (outcome, funnel) = tokio::select! {
+            _ = cancelled => {
+                lease.close_owned().await;
+                bail!("viewer closed")
+            }
+            result = dial_link(&lease.endpoint, &mut link, relay_only, limit) => result,
+        };
+        // 超时和网络错误仍是有效的首拨结果，交给统一恢复逻辑判断能否重试。
+        Ok((lease, DialAttempt { link, relay_only, tried_addrs, started_at, outcome, funnel }))
+    }));
+    InitialDialTask { runtime, task, cancel: Some(cancel) }
 }
 
 // 首拨失败后最多恢复一次。显式指定中转或正在测试中转时，不回退到自动线路。
@@ -747,18 +789,22 @@ fn retry_failed_initial_dial(
     args: &ViewArgs,
     lease: &mut crate::lobby::OutboundEndpoint,
     attempt: &mut DialAttempt,
+    trace: &ViewerTrace,
 ) -> Result<bool> {
     // 返回值表示是否实际重试过。连接是否成功仍由 attempt.outcome 判断，首拨成功时直接沿用连接。
     if matches!(attempt.outcome, net::DialResult::Connected(_)) {
         return Ok(false);
     }
 
+    trace.record(|| tracing::warn!(target: "dial", timeout = matches!(attempt.outcome, net::DialResult::TimedOut),
+        elapsed_ms = attempt.started_at.elapsed().as_millis(), "Initial dial failed"));
     let link = &mut attempt.link;
     if attempt.relay_only {
         // 强制中转和指定中转测试都要求保持原线路约束，切换到自动线路会违背用户选择。
         if args.relay_only || link.testing_relay() {
             return Ok(false);
         }
+        trace.record(|| tracing::info!(target: "dial", "Retrying with automatic route selection"));
         log!("no connection through the relay in {} s: 自动 instead", RELAY_TRY.as_secs());
         // 自动线路需要允许直连的端点。先释放原租约拥有的端点，再把新租约写回调用方。
         runtime.block_on(lease.close_owned());
@@ -766,8 +812,9 @@ fn retry_failed_initial_dial(
         *lease = runtime.block_on(while_open(None, link.open(false)))??;
         // 沿用首拨的计时起点，仅替换本次拨号的结果和统计。此分支结束后不再刷新地址重试。
         (attempt.outcome, attempt.funnel) = runtime.block_on(while_open(None, dial_link(&lease.endpoint, link, false, Duration::from_secs(15))))?;
-    } else if link.from_lobby {
+    } else if link.uses_node() {
         // 自动线路可能碰到节点尚未上线或旧地址失效。把刷新、等待上线和重拨一起纳入窗口关闭监听。
+        trace.record(|| tracing::info!(target: "dial", "Refreshing candidate addresses before retry"));
         log!("initial dial did not connect; refreshing candidates from local node and retrying once");
         (attempt.outcome, attempt.funnel) =
             runtime.block_on(while_open(None, refresh_candidates_and_redial(lease, link, &attempt.tried_addrs)))??;
@@ -827,40 +874,6 @@ fn connection_from_dial_result(outcome: net::DialResult) -> Result<Connection> {
     }
 }
 
-// 返回握手能力、可复用的早期窗口、GPU 选择结果和预编译任务。只有握手依赖的部分需要在这里等待。
-#[cfg(windows)]
-fn resolve_decoder_probe(
-    decoder: DecoderProbe,
-    initial_dial: &mut InitialDial,
-) -> (Result<u8>, Option<EarlyWindow>, InitialGpu, Option<std::thread::JoinHandle<()>>) {
-    match decoder {
-        DecoderProbe::Early(mut window) => {
-            // 窗口渲染线程已经负责 GPU 和着色器。读取它报告的能力与等待时长，并将窗口原样交还会话。
-            let (caps, waited) = window.render.caps();
-            initial_dial.capability_wait = waited;
-            (caps, Some(window), InitialGpu::Ready(None), None)
-        }
-        DecoderProbe::Probing { worker, h264_only, precompile } => {
-            // 禁用 HEVC 时直接握手，把仍在进行的 GPU 选择交给渲染端。
-            if h264_only {
-                return (Ok(0), None, InitialGpu::H264(worker), Some(precompile));
-            }
-            // 连接建立时探测可能已经完成。只有仍在运行时才把 join 的耗时计为额外等待。
-            let wait_at = Instant::now();
-            let waiting = !worker.is_finished();
-            let selection = worker.join().unwrap_or_else(|_| Err(anyhow!("HEVC probe panicked")));
-            if waiting {
-                initial_dial.capability_wait = wait_at.elapsed();
-            }
-            // 成功时把选中的 GPU 留给渲染端复用。失败时保留错误供握手降级并记录原因。
-            match selection {
-                Ok(selected) => (Ok(selected.caps), None, InitialGpu::Ready(Some(selected)), Some(precompile)),
-                Err(e) => (Err(e), None, InitialGpu::Ready(None), Some(precompile)),
-            }
-        }
-    }
-}
-
 // 把解码、输入和窗口能力合并为协议位掩码。某项能力不可用时只去掉对应的位。
 fn initial_hello_capabilities(args: &ViewArgs, hevc_caps: Result<u8>) -> u8 {
     // 探测失败只回退到 H.264。其余能力按只读权限、主窗口或分离窗口角色分别声明。
@@ -889,24 +902,24 @@ fn initial_hello_capabilities(args: &ViewArgs, hevc_caps: Result<u8>) -> u8 {
 fn finish_dial_and_run_session(
     runtime: &tokio::runtime::Runtime,
     args: &ViewArgs,
-    started_at: Instant,
     lease: &mut crate::lobby::OutboundEndpoint,
     mut attempt: DialAttempt,
-    settings: InitialDisplaySettings,
-    decoder: DecoderProbe,
+    resources: ViewerResources,
 ) -> Result<()> {
+    let ViewerResources { trace, started_at, settings, input, display } = resources;
     // 先让恢复流程更新租约与拨号状态，再取出最终线路，确保连接、端点和统计来自同一次拨号。
-    let retried = retry_failed_initial_dial(runtime, args, lease, &mut attempt)?;
+    let retried = retry_failed_initial_dial(runtime, args, lease, &mut attempt, &trace)
+        .inspect_err(|e| trace.failure("dial_retry", e))?;
     let DialAttempt { link, relay_only, started_at: dial_start, outcome, funnel, .. } = attempt;
     // 最终仍未连通时直接返回，不再等待解码线程或发送 Hello。
-    let conn = connection_from_dial_result(outcome)?;
+    let conn = connection_from_dial_result(outcome).inspect_err(|e| trace.failure("quic_connect", e))?;
     // dial_ms 从首拨开始算，包含中途的恢复耗时。路径、RTT 和 funnel 取最终成功的那次拨号。
     let connected_at = Instant::now();
     let dial_ms = connected_at.duration_since(dial_start).as_millis() as u64;
     let (init_path, _, init_rtt_ms) = net::selected_path(&conn);
+    trace.record(|| tracing::info!(target: "dial", path = path_kind_code(init_path), rtt_ms = %format_rtt_wire(init_path, init_rtt_ms),
+        elapsed_ms = dial_ms, retried, "QUIC connection established"));
     // t_start 是窗口启动时间，dial_at 是首拨起点。warm_ep 表示最终使用的端点是否复用。
-    // 解码等待时长先记为零，Windows 在读取探测结果时补上实际等待时间。
-    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut initial_dial = InitialDial {
         dial_at: dial_start,
         capability_wait: Duration::ZERO,
@@ -920,13 +933,13 @@ fn finish_dial_and_run_session(
         retried,
     };
 
-    // 连通后才等待解码能力，避免把探测时间计入拨号耗时。
-    #[cfg(windows)]
-    let (hevc_caps, early_window, initial_gpu, precompile) = resolve_decoder_probe(decoder, &mut initial_dial);
-    // 其他平台若探测线程异常退出，按不支持 HEVC 处理；正常返回的探测错误交给下方统一记录。
-    #[cfg(not(windows))]
-    let hevc_caps = decoder.join().unwrap_or(Ok(0));
+    // 现在才等待解码能力，探测与网络并行的部分不计入额外等待时间。
+    let (presentation, hevc_caps) = display.resolve_decoder(&mut initial_dial);
+    if hevc_caps.is_err() {
+        trace.record(|| tracing::warn!(target: "render", "Decoder probe failed, falling back to H.264"));
+    }
     let caps = initial_hello_capabilities(args, hevc_caps);
+    trace.record(|| tracing::debug!(target: "handshake", caps, wait_ms = initial_dial.capability_wait.as_millis(), "Handshake capabilities ready"));
     // desktop_hello 从 watch 接收端读取当前能力。首次握手只需要快照，因此无需保留发送端。
     let (_, mut initial_caps) = watch::channel(caps);
     // 从最终线路取证明，因为重建端点可能更新证明。根据分离授权和能力位选择对应的 Hello 消息。
@@ -935,7 +948,15 @@ fn finish_dial_and_run_session(
     // 这里只等待控制流打开和请求写入。first_stream 连同可能的发送错误一起交给 run_connected，
     // 由它结合主机关闭原因判断是否需要在服务交接后重新握手。
     // 窗口关闭时 while_open 会关闭已建立的连接。这里的 ? 只传播外层取消错误，保留内部发送结果。
+    let hello_started = Instant::now();
     let first_stream = runtime.block_on(while_open(Some(&conn), super::session::send_hello(&conn, hello, primary)))?;
+    trace.record(|| {
+        if first_stream.is_ok() {
+            tracing::info!(target: "handshake", elapsed_ms = hello_started.elapsed().as_millis(), "Desktop Hello sent");
+        } else {
+            tracing::warn!(target: "handshake", "Initial Hello failed, checking for host handoff");
+        }
+    });
     // 日志记录的是 QUIC 建连时刻的路径和往返延迟，此时尚未确认主机接受了桌面请求。
     log!(
         "viewer startup: QUIC connected in {dial_ms} ms via {} (rtt {}), funnel: [{}]",
@@ -943,22 +964,10 @@ fn finish_dial_and_run_session(
         format_rtt_log(init_path, init_rtt_ms),
         format_dial_funnel(&initial_dial.funnel, retried)
     );
-    // 把线路和租约副本交给会话，供后续切换和重连。Windows 同时移交窗口、GPU 和预编译任务。
-    run_connected(
-        runtime,
-        args,
-        Route { link, ep: lease.endpoint.clone(), lease: lease.clone(), relay_only },
-        &conn,
-        initial_dial,
-        first_stream,
-        caps,
-        #[cfg(windows)]
-        early_window,
-        #[cfg(windows)]
-        initial_gpu,
-        #[cfg(windows)]
-        precompile,
-    )
+    // 连接、首个控制流和统计必须来自同一次拨号。会话接管它们以及已准备好的输入和渲染资源。
+    let route = Route { link, ep: lease.endpoint.clone(), lease: lease.clone(), relay_only };
+    let connected = super::session::ConnectedViewer { trace, route, conn, initial_dial, first_stream, caps, input, presentation };
+    run_connected(runtime, args, connected)
 }
 
 /// The connection's endpoint and 线路, replaced when 线路 changes.
@@ -972,12 +981,12 @@ pub(super) struct Route {
 impl Route {
     /// Manual CLI and an explicitly relay-only route must not initiate direct probes.
     pub(super) fn public_pause_route(&self, conn: &Connection) -> Option<(Endpoint, Connection)> {
-        (self.link.from_lobby && !self.relay_only && self.link.relays.public).then(|| (self.ep.clone(), conn.clone()))
+        (self.link.uses_node() && !self.relay_only && self.link.relays.public).then(|| (self.ep.clone(), conn.clone()))
     }
 
-    /// Eligible for seamless physical-LAN hot migration (lobby sessions that allow direct IP).
+    /// Eligible for seamless physical-LAN hot migration (node-managed routes that allow direct IP).
     pub(super) fn lan_upgrade_route(&self, conn: &Connection) -> Option<(Endpoint, Connection)> {
-        (self.link.from_lobby && !self.relay_only).then(|| (self.ep.clone(), conn.clone()))
+        (self.link.uses_node() && !self.relay_only).then(|| (self.ep.clone(), conn.clone()))
     }
 
     /// Over to `relay_only`: the old endpoint goes first, so the relays never
@@ -996,7 +1005,7 @@ impl Route {
     }
 
     /// Queries the local node for fresh candidate addresses and relays before
-    /// reconnecting. No-op for manual CLI invocations (`!from_lobby`) and
+    /// reconnecting. No-op for static routes and
     /// bounded so a stalled/absent pipe never blocks reconnect.
     pub(super) async fn refresh_from_node(&mut self) -> Result<()> {
         let changed = refresh_link_from_node(&mut self.link).await?;
@@ -1125,7 +1134,7 @@ async fn local_node_reply_or_closed(conn: &Connection, cmd: String) -> Option<St
     }
 }
 
-/// Discover fresh physical LAN and EasyTier paths on an active lobby Viewer session.
+/// Discover fresh physical LAN and EasyTier paths on an active node-managed session.
 pub(super) async fn watch_lan_upgrade(ep: Endpoint, conn: Connection) {
     use iroh::Watcher;
     const POLL_INTERVAL: Duration = Duration::from_secs(10);
@@ -1255,13 +1264,99 @@ mod tests {
         assert!(new_live_wan("ok\t8.8.8.8:8", &mut seen).is_empty());
     }
 
-    fn cli_link(flags: &[&str]) -> Link {
+    fn viewer_args(flags: &[&str]) -> ViewArgs {
         use clap::Parser;
         let id = SecretKey::from_bytes(&[9; 32]).public().to_string();
-        let cmd = ["remote-control", "view", &id, "--key", "test-no-public/device.key", "--addr", "192.168.1.5:1111"];
-        let cli = crate::Cli::try_parse_from(cmd.into_iter().chain(flags.iter().copied())).unwrap();
+        let cli = crate::Cli::try_parse_from(["remote-control", "view", &id].into_iter().chain(flags.iter().copied())).unwrap();
         let Some(crate::Cmd::View(args)) = cli.cmd else { unreachable!() };
-        Link::new(&args, Some(SecretKey::from_bytes(&[7; 32])), "proof".into(), args.proof_stdin, None).unwrap()
+        args
+    }
+
+    #[test]
+    fn cli_discovers_signed_plan_and_preserves_no_public() {
+        let mut args = viewer_args(&["--no-public"]);
+        let peer = args.id;
+        let device = SecretKey::from_bytes(&[3; 32]);
+        // 只替换 IPC 传输，使用真实签名和解析逻辑。地址是计划中的测试数据，无需连接该端口。
+        let (link, issuer) = discover_node_link(&mut args, |request| {
+            let session = request.strip_prefix(&format!("dial-proof\t{peer}\t")).unwrap().parse()?;
+            let proof = crate::ident::issue(&device, session);
+            Ok(format!("ok\t{proof}\t127.0.0.1:45001\t\t\t1\tpeer"))
+        }).unwrap().unwrap();
+        assert_eq!(issuer, device.public());
+        let session = match &link.provider {
+            EndpointProvider::Session(secret) => secret.public(),
+            #[cfg(windows)]
+            EndpointProvider::Shared { .. } => panic!("CLI must own its session key"),
+        };
+        assert_eq!(crate::ident::identify(session, &link.proof()).unwrap(), issuer);
+        assert!(link.uses_node());
+        assert_eq!(link.addrs, vec!["127.0.0.1:45001".parse::<SocketAddr>().unwrap()]);
+        assert!(!link.relays.public);
+        assert!(link.via.is_empty());
+    }
+
+    #[test]
+    fn manual_cli_routes_never_request_node_credentials() {
+        for flags in [
+            &["--standalone"][..],
+            &["--proof-stdin"],
+            &["--key", "custom.key"],
+            &["--addr", "127.0.0.1:45001"],
+            &["--via", "https://relay.example/"],
+            &["--relay", "https://relay.example/"],
+        ] {
+            let mut args = viewer_args(flags);
+            assert!(discover_node_link(&mut args, |_| panic!("unexpected IPC for {flags:?}")).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn cli_distinguishes_unavailable_node_from_invalid_reply() {
+        let mut args = viewer_args(&[]);
+        assert!(discover_node_link(&mut args, |_| Err(anyhow!("offline"))).unwrap().is_none());
+        let other_session = SecretKey::generate();
+        let proof = crate::ident::issue(&SecretKey::generate(), other_session.public());
+        for reply in ["err\tdenied".to_owned(), "ok\t\t\t\t\t0".to_owned(), format!("ok\t{proof}\t\t\t\t0")] {
+            assert!(discover_node_link(&mut args, |_| Ok(reply)).is_err());
+        }
+        assert!(discover_node_link(&mut args, |request| {
+            let session = request.rsplit('\t').next().unwrap().parse()?;
+            Ok(format!("ok\t{}\tbad-plan", crate::ident::issue(&other_session, session)))
+        }).is_err());
+        assert!(!args.no_public && args.addr.is_empty());
+    }
+
+    #[test]
+    fn abandoning_initial_dial_waits_for_cancellation() {
+        // 模拟创建窗口失败。Drop 返回时，首拨任务必须已经收到退出通知并完成收尾。
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let (cancel, cancelled) = tokio::sync::oneshot::channel();
+        let (finished, done) = std::sync::mpsc::channel();
+        let task = runtime.spawn(async move {
+            cancelled.await.unwrap();
+            finished.send(()).unwrap();
+            Err(anyhow!("viewer closed"))
+        });
+        drop(InitialDialTask { runtime: &runtime, task, cancel: Some(cancel) });
+        done.try_recv().unwrap();
+    }
+
+    #[test]
+    fn completed_initial_dial_error_is_returned_without_polling_twice() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let (cancel, _cancelled) = tokio::sync::oneshot::channel();
+        let task = runtime.spawn(async { Err(anyhow!("endpoint unavailable")) });
+        let result = InitialDialTask { runtime: &runtime, task, cancel: Some(cancel) }.wait();
+        assert_eq!(result.err().unwrap().to_string(), "endpoint unavailable");
+    }
+
+    fn cli_link(flags: &[&str]) -> Link {
+        let mut options = vec!["--key", "test-no-public/device.key", "--addr", "192.168.1.5:1111"];
+        options.extend_from_slice(flags);
+        let args = viewer_args(&options);
+        let source = if args.proof_stdin { DialPlanSource::Node } else { DialPlanSource::Static };
+        Link::new(&args, EndpointProvider::Session(SecretKey::from_bytes(&[7; 32])), "proof".into(), source).unwrap()
     }
 
     #[test]
@@ -1374,17 +1469,13 @@ mod tests {
         let peer_id = SecretKey::from_bytes(&[9; 32]).public();
         let mut link = Link {
             id: peer_id,
-            secret: Some(secret.clone()),
+            provider: EndpointProvider::Session(secret.clone()),
             primary: Vec::new(),
-            #[cfg(windows)]
-            source: None,
-            #[cfg(windows)]
-            confirmed: false,
             relays: net::Relays { own: vec![], public: false, theirs: vec![r1.clone()], token: Some("proof".into()), keep: false },
             addrs: vec![a_old],
             via: vec![r1.clone()],
             no_public: true,
-            from_lobby: true,
+            plan_source: DialPlanSource::Node,
         };
         link.merge_dial(plan.clone());
         assert!(!link.relays.public, "--no-public must never be re-enabled");
@@ -1405,17 +1496,13 @@ mod tests {
         // 2) relay_only=true excludes direct IPs & public relays and honors primary().
         let mut link_ro = Link {
             id: peer_id,
-            secret: Some(secret),
+            provider: EndpointProvider::Session(secret),
             primary: Vec::new(),
-            #[cfg(windows)]
-            source: None,
-            #[cfg(windows)]
-            confirmed: false,
             relays: net::Relays { own: vec![], public: true, theirs: vec![r1.clone()], token: Some("proof".into()), keep: false },
             addrs: vec![a_old],
             via: vec![r1.clone()],
             no_public: false,
-            from_lobby: true,
+            plan_source: DialPlanSource::Node,
         };
         link_ro.merge_dial(plan);
         let t_primary = link_ro.dial_target_with_primary(true, &[r2.clone()]);

@@ -165,21 +165,8 @@ impl DirectReport {
         };
         self.next = Some(now + delay);
         let req = format!("direct-seen\t{}\t{addr}", conn.remote_id());
-        #[cfg(windows)]
-        let source = local().node.get().cloned();
         self.pending = std::thread::Builder::new().name("view-direct-seen".into()).spawn(crate::session_log::worker(move || {
-            #[cfg(feature = "embedded")]
-            if let Some(reply) = crate::embedded::viewer_reply(&req) {
-                return (addr, reply.is_ok_and(|reply| reply == "ok\t"));
-            }
-            #[cfg(windows)]
-            let reply = if let Some(source) = source {
-                source.local_reply(&req)
-            } else {
-                crate::node::call_here_with_wait(&req, Duration::from_millis(250))
-            };
-            #[cfg(not(windows))]
-            let reply = crate::node::call_here_with_wait(&req, Duration::from_millis(250));
+            let reply = super::connection::request_local_node(&req, Duration::from_millis(250));
             let accepted = reply.is_ok_and(|reply| reply == "ok\t");
             (addr, accepted)
         })).ok();
@@ -280,18 +267,40 @@ fn stats_panel(
     StatsPanel { tone, badge, rows }
 }
 
-#[allow(clippy::too_many_arguments)]
+// 直连上报取决于节点能力。日志输出则取决于父进程是否需要独占标准输出解析状态，
+// 两者相互独立，原生 CLI 自动发现节点后仍沿用原来的输出方式。
+pub(super) struct StatsOptions {
+    csv: Option<PathBuf>,
+    seconds: Option<u64>,
+    probe: bool,
+    uses_node: bool,
+    reserve_stdout: bool,
+}
+
+impl StatsOptions {
+    pub(super) fn new(args: &ViewArgs, uses_node: bool) -> Self {
+        let managed = args.proof_stdin;
+        #[cfg(feature = "embedded")]
+        let managed = managed || crate::embedded::viewer_key().is_some();
+        Self {
+            csv: args.csv.clone(),
+            seconds: args.seconds,
+            probe: args.probe,
+            uses_node,
+            reserve_stdout: cfg!(target_os = "macos") && managed,
+        }
+    }
+}
+
 pub(super) async fn stats_loop(
     sh: Arc<Shared>,
     wstate: Arc<WindowState>,
     counters: Arc<Mutex<RxCounters>>,
     encoder: String,
-    csv: Option<PathBuf>,
-    seconds: Option<u64>,
-    probe: bool,
-    from_lobby: bool,
+    options: StatsOptions,
 ) -> Result<()> {
     use std::io::Write;
+    let StatsOptions { csv, seconds, probe, uses_node, reserve_stdout } = options;
     let mut file = match &csv {
         Some(p) => {
             let new = !p.exists();
@@ -306,7 +315,7 @@ pub(super) async fn stats_loop(
     let mut probe_done = !probe;
     let mut last_path = String::new();
     let mut last_reported_route: Option<(net::PathKind, Option<u64>)> = None;
-    let mut direct_report = from_lobby.then(DirectReport::default);
+    let mut direct_report = uses_node.then(DirectReport::default);
     let mut session_epoch = 1u64;
     let mut last_conn_id = sh.active_conn.lock().unwrap().stable_id();
     let mut host_sample_seq = 0u64;
@@ -454,7 +463,7 @@ pub(super) async fn stats_loop(
             r.max_gap_ms,
         );
         if !crate::session_log::write(&stats_line) {
-            if cfg!(target_os = "macos") && from_lobby {
+            if reserve_stdout {
                 eprintln!("{stats_line}");
             } else {
                 println!("{stats_line}");

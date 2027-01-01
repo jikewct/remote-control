@@ -652,7 +652,7 @@ fn swap_and_invert_actions_refresh_only_after_a_saved_preference() {
     let quality = QualitySession::at(dir.join("quality.txt"), "peer", None, None);
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let state = window::WindowState::new(CtrlTx::new(tx, Instant::now()), (320, 240), true, false);
-    let viewer = window::create_instance(state, quality.clone(), AudioSession::at(dir.join("audio.txt"), "peer"),
+    let viewer = window::create_instance(window::new_instance(), state, quality.clone(), AudioSession::at(dir.join("audio.txt"), "peer"),
         "input preferences", (320, 240), false, || {}).unwrap();
     viewer.ready().unwrap();
     viewer.with(|| {

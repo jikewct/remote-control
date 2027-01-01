@@ -6,7 +6,7 @@ mod backend;
 mod directory;
 #[cfg(windows)]
 pub(crate) use backend::ViewerSource;
-pub(crate) use backend::OutboundEndpoint;
+pub(crate) use backend::{OutboundEndpoint, dial_proof_reply};
 #[cfg(windows)]
 pub(crate) mod handoff;
 #[cfg_attr(target_os = "macos", path = "../mac/lobby_host.rs")]

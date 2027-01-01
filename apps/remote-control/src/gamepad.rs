@@ -956,7 +956,7 @@ mod tests {
         let open = |name| {
             let (s, rx) = state(true);
             let dir = std::env::temp_dir().join(format!("rc-gamepad-test-{}", std::process::id()));
-            let w = window::create_instance(s.clone(),
+            let w = window::create_instance(window::new_instance(), s.clone(),
                 QualitySession::at(dir.join("q"), name, None, None),
                 AudioSession::at(dir.join("a"), name), name, (160, 100), true, || {}).unwrap();
             w.ready().unwrap();

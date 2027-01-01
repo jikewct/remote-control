@@ -42,7 +42,7 @@ use crate::{
     window::{self, WindowState},
 };
 
-/// The Mac/Linux viewer’s counterpart to `decode::render_loop`.
+/// macOS 和 Linux 在主线程创建窗口后启动各自的渲染后端。
 #[cfg(target_os = "macos")]
 #[path = "../mac/render.rs"]
 mod render;
@@ -57,10 +57,12 @@ mod decode;
 #[cfg(windows)]
 pub(crate) use decode::{ViewerGpuCache, warm_gpu_cache};
 mod session;
+mod session_trace;
+pub(crate) use session_trace::ViewerTrace;
 mod stats;
 
 pub(crate) use connection::DialPlan;
-use connection::{parse_dial_reply, run_inner};
+use connection::{parse_dial_reply, run_process_viewer};
 
 pub(crate) const DEFAULT_SIM_LOSS: f64 = 0.0;
 pub(crate) const DEFAULT_SIM_BURST: f64 = 1.0;
@@ -91,6 +93,9 @@ pub struct ViewArgs {
     /// The host's name, for the window title.
     #[arg(long)]
     name: Option<String>,
+    /// Optional account device code for the viewer log. Never used for authorization or routing.
+    #[arg(long, hide = true)]
+    pub(crate) device_code: Option<String>,
     /// Temporarily set the Windows desktop size; restore it on disconnect.
     #[arg(long, value_parser = ["1280x720", "1600x900", "1920x1080", "2560x1440", "3840x2160"], conflicts_with = "view_only")]
     desktop_resolution: Option<String>,
@@ -110,6 +115,9 @@ pub struct ViewArgs {
     /// line (the lobby; with the service, only the service can read the device key).
     #[arg(long)]
     proof_stdin: bool,
+    /// Skip local node discovery and dial using only the command line and local defaults.
+    #[arg(long, conflicts_with = "proof_stdin")]
+    standalone: bool,
     /// Show only this display, in a window of its own: the Display menu's
     /// "New window" (the host's display id, see `MonitorDesc::id`).
     #[arg(long)]
@@ -179,17 +187,39 @@ impl EmbeddedView {
     }
 
     /// A standalone viewer owns the main thread and its own Tokio runtime.
-    pub fn run(mut self, request: crate::embedded::NodeRequest) -> Result<()> {
+    pub fn run(self, request: crate::embedded::NodeRequest) -> Result<()> {
+        anyhow::ensure!(!self.args.standalone, "--standalone requires the native CLI");
         let key = self.key()?.to_owned();
-        let reply = request(&format!("dial\t{}", self.args.id))?;
-        let plan = parse_dial_reply(&reply).ok_or_else(|| anyhow!("local node did not return a route"))?;
-        self.args.addr.extend(plan.addrs);
-        self.args.via.extend(plan.via);
-        self.args.relay.extend(plan.own);
-        self.args.no_public |= !plan.public;
-        crate::embedded::set_viewer(key, request)?;
-        crate::setup_process();
-        run(self.args)
+        self.args.run_traced("runtime", |mut args, trace| {
+            let started = Instant::now();
+            let reply = request(&format!("dial\t{}", args.id)).inspect_err(|e| trace.failure("node_request", e))?;
+            let plan = parse_dial_reply(&reply).ok_or_else(|| anyhow!("local node did not return a route"))
+                .inspect_err(|e| trace.failure("dial_plan", e))?;
+            trace.record(|| tracing::info!(target: "node", elapsed_ms = started.elapsed().as_millis(), "Received connection plan from local node"));
+            args.apply_dial_plan(plan);
+            crate::embedded::set_viewer(key, request)?;
+            crate::setup_process();
+            run_with_trace(args, trace)
+        })
+    }
+}
+
+impl ViewArgs {
+    // 在第一次 IPC 请求前建立日志，失败的连接也有自己的记录。分离窗口独立记录整个生命周期。
+    fn run_traced(self, source: &str, run: impl FnOnce(Self, ViewerTrace) -> Result<()>) -> Result<()> {
+        let key = self.key.clone().unwrap_or_else(net::default_key_path);
+        let name = self.name.clone().unwrap_or_default();
+        let code = self.device_code.clone();
+        let source = if self.popout_pipe { "popout" } else if self.proof_stdin { "lobby" } else { source };
+        ViewerTrace::run(&key, &name, code.as_deref(), self.id, source, |trace| run(self, trace))
+    }
+
+    // 合入节点候选时保留调用方更严格的限制，特别是显式指定的 --no-public。
+    fn apply_dial_plan(&mut self, plan: DialPlan) {
+        self.addr.extend(plan.addrs);
+        self.via.extend(plan.via);
+        self.relay.extend(plan.own);
+        self.no_public |= !plan.public;
     }
 }
 
@@ -211,11 +241,13 @@ impl ViewArgs {
             no_public: !plan.public,
             relay_only: false,
             name: Some(name),
+            device_code: None,
             desktop_resolution: None,
             mbps: None,
             fps: None,
             key,
             proof_stdin: false,
+            standalone: false,
             display: None,
             private_display: false,
             popout_pipe: false,
@@ -425,6 +457,7 @@ pub(super) fn format_dial_funnel(f: &net::DialFunnel, retried: bool) -> String {
 }
 
 struct Shared {
+    trace: ViewerTrace,
     desktop_resolution: Option<(u16, u16)>,
     ctrl: CtrlTx,
     caps: watch::Sender<u8>,
@@ -510,6 +543,12 @@ impl Shared {
         let info_to_idr = stamp(info, idr);
         let idr_to_present = stamp(idr, Some(shown_at));
         let warm_ep = start.warm_ep;
+        // 使用实际首次呈现时刻。解码器收到数据并不代表用户已经看到画面。
+        self.trace.record(|| tracing::info!(target: "render", total_elapsed_ms = metrics.viewer_total_ms,
+            path = path_kind_code(frame_path), rtt_ms = %format_rtt_wire(frame_path, frame_rtt_ms), "First frame displayed"));
+        self.trace.record(|| tracing::debug!(target: "render", click_to_dial_ms = click_to_dial, dial_ms = metrics.dial_ms,
+            quic_to_hello_ms = %quic_to_hello, capability_wait_ms = capability_wait, hello_to_info_ms = %hello_to_info,
+            info_to_idr_ms = %info_to_idr, idr_to_present_ms = %idr_to_present, warm_ep, "First frame timing breakdown"));
         log!("first picture shown");
         log!(
             "startup summary: click_to_dial={click_to_dial} ms, dial_ms={}, quic_to_hello={quic_to_hello} ms, capability_wait={capability_wait} ms, hello_to_info={hello_to_info} ms, info_to_idr={info_to_idr} ms, idr_to_present={idr_to_present} ms, warm_ep={warm_ep}, conn_to_frame={} ms, viewer_total={} ms, init={} ({}), frame={} ({}), funnel=[{}]{flags_log}",
@@ -632,6 +671,7 @@ fn desktop_hello(
 /// What a window popped out of this one needs to start a session of its own.
 struct DetachSpec {
     device: String,
+    device_code: Option<String>,
     key: PathBuf,
     addr: Vec<SocketAddr>,
     via: Vec<RelayUrl>,
@@ -686,9 +726,9 @@ pub(crate) struct LobbyLaunch {
 }
 
 #[cfg(windows)]
-pub(crate) fn run_lobby(a: ViewArgs, launch: LobbyLaunch) -> Result<()> {
+pub(crate) fn run_lobby(a: ViewArgs, launch: LobbyLaunch, trace: ViewerTrace) -> Result<()> {
     anyhow::ensure!(!a.proof_stdin && !a.private_display && !a.popout_pipe, "stdin options require a standalone viewer");
-    connection::run_windows(&a, Some(launch))
+    connection::run_lobby_viewer(&a, launch, trace)
 }
 
 pub(crate) enum ViewEvent {
@@ -903,13 +943,7 @@ fn lobby_popout(spec: Arc<DetachSpec>, issuer: EndpointId) -> Result<(DialPlan, 
         let _permit = permit;
         let result = (|| {
             let wait = Duration::from_millis(500);
-            let ask = |request: &str| {
-                #[cfg(feature = "embedded")]
-                if let Some(reply) = crate::embedded::viewer_reply(request) { return reply; }
-                #[cfg(windows)]
-                if let Some(source) = local().node.get() { return source.local_reply(request); }
-                crate::node::call_here_with_wait(request, wait)
-            };
+            let ask = |request: &str| connection::request_local_node(request, wait);
             let reply = ask(&format!("dial\t{}", spec.device))?;
             let plan = parse_dial_reply(&reply).ok_or_else(|| anyhow!("local node did not return a route"))?;
             let key = SecretKey::generate();
@@ -990,6 +1024,9 @@ fn detach_in(display: &str, label: &str, private_grant: Option<&str>, cancelled:
         args.extend(["--hevc-caps".into(), normalize_hevc_caps(*caps.borrow()).to_string()]);
     }
     log!("a window for {title} ({label}): {}", args.join(" "));
+    if let Some(code) = &spec.device_code {
+        args.push(format!("--device-code={code}"));
+    }
     // The window's own output goes to `popout-<display>.log`, as the lobby's
     // windows have theirs: a window that dies at once leaves the reason there,
     // and a second display's window does not truncate the first one's.
@@ -1053,7 +1090,7 @@ fn detach_in(display: &str, label: &str, private_grant: Option<&str>, cancelled:
     Ok(pid)
 }
 
-/// Cancel only this viewer's pending setup; standalone sessions have no Lobby cancel handle.
+/// Windows 每个窗口都有独立的退出信号，取消时只关闭该窗口正在建立的连接。
 async fn while_open<F: std::future::Future>(conn: Option<&Connection>, f: F) -> Result<F::Output> {
     #[cfg(windows)]
     if let Some(view) = window::bound_handle() {
@@ -1066,19 +1103,24 @@ async fn while_open<F: std::future::Future>(conn: Option<&Connection>, f: F) -> 
     Ok(f.await)
 }
 
-pub fn run(a: ViewArgs) -> Result<()> {
+pub fn run(args: ViewArgs) -> Result<()> {
+    args.run_traced("cli", run_with_trace)
+}
+
+fn run_with_trace(a: ViewArgs, trace: ViewerTrace) -> Result<()> {
     let key = a.key.clone().unwrap_or_else(net::default_key_path);
-    let prefs = crate::store::Settings::load_read_only(&crate::store::settings_path(&key))?;
+    let prefs = crate::store::Settings::load_read_only(&crate::store::settings_path(&key))
+        .inspect_err(|e| trace.failure("settings", e))?;
     crate::i18n::set_pref(prefs.language);
     crate::theme::set_axes(prefs.theme_axes);
     crate::theme::set_pref(prefs.theme);
     #[cfg(target_os = "macos")]
     crate::macviewer::init_keys(&key);
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(target_os = "linux")]
     window::init_hotkeys(&key);
     #[cfg(not(windows))]
     crate::quality::start(&a.id.to_string(), a.fps, a.mbps, !cfg!(target_os = "macos") || prefs.cmd_as_ctrl);
-    let r = run_inner(&a);
+    let r = run_process_viewer(a, trace);
     if let Err(e) = &r {
         println!("@status failed\t{e:#}");
     }
