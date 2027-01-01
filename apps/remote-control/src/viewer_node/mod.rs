@@ -20,7 +20,6 @@ use iroh::{
 pub use rc_viewer::control::StampedMsg;
 use tokio::{
     sync::{mpsc, watch},
-    task::AbortHandle,
 };
 #[cfg(windows)]
 use windows::Win32::Foundation::HWND;
@@ -53,6 +52,8 @@ mod render;
 pub(crate) mod render;
 
 mod connect;
+mod context;
+use context::{SessionContext, ViewerContext};
 mod control;
 #[cfg(windows)]
 mod decode;
@@ -76,6 +77,8 @@ pub use options::ViewerOptions;
 pub use prepare::DialPlan;
 use std::path::Path;
 
+mod lifecycle;
+use lifecycle::SessionLifecycle;
 mod state;
 use state::*;
 
@@ -113,27 +116,16 @@ impl Viewer {
     }
 
     /// 每次从原始启动限制和最新 Host 回复生成计划，不累积过期候选。
-    pub fn before_connect(&self) -> Result<DialPlan> {
+    pub fn request_dial_plan(&self) -> Result<DialPlan> {
         let reply = (self.node_request)(&format!("dial\t{}", self.options.endpoint_id))?;
         DialPlan::from_reply(&reply, &self.options)
     }
 
     /// 日志覆盖首次 Host 请求和退出清理。每个进程只拥有一个窗口运行时。
-    pub fn run(self, desktop: ViewerDesktop) -> Result<()> {
-        let options = &self.options;
-        let source = if options.popout_pipe { "popout" } else { "runtime" };
-        // SDK 只从 stdout 读取状态，平台线程的普通诊断也必须走 stderr。
-        let previous = crate::stats::LOG_STDERR.swap(true, Ordering::Relaxed);
-        let result = ViewerTrace::run(
-            &options.key,
-            options.name.as_deref().unwrap_or_default(),
-            options.device_code.as_deref(),
-            options.endpoint_id,
-            source,
-            options.viewer_log,
-            |trace| self.run_viewer(trace, desktop),
-        );
-        crate::stats::LOG_STDERR.store(previous, Ordering::Relaxed);
+    pub fn run_with_log(self, desktop: ViewerDesktop) -> Result<()> {
+        let log = session_trace::ViewerLog::start(&self.options);
+        let result = self.run(log.trace.clone(), desktop);
+        log.finish(&result);
         if result.as_ref().is_err_and(|error| error.is::<ViewerClosed>()) {
             closed_status("viewer closed".to_owned());
             return Ok(());
@@ -144,19 +136,23 @@ impl Viewer {
         result
     }
 
-    fn run_viewer(&self, trace: ViewerTrace, desktop: ViewerDesktop) -> Result<()> {
-        let options = &self.options;
-        let plan = self.before_connect().inspect_err(|e| trace.failure("dial_plan", e))?;
+    fn run(&self, trace: ViewerTrace, desktop: ViewerDesktop) -> Result<()> {
+        let prepared = self.before_connect(trace, desktop)?;
+        let connecting = prepared.start_connect()?;
+        let connected = connecting.wait_for_connect()?;
+        let handshaking = connected.before_handshake()?;
+        let session = handshaking.handshake()?;
+        session.run()
+    }
+
+    fn before_connect(&self, trace: ViewerTrace, desktop: ViewerDesktop) -> Result<connect::PreparedViewer<'_>> {
+        let plan = self.request_dial_plan().inspect_err(|e| trace.failure("dial_plan", e))?;
         crate::setup_process();
-        let primary = prepare::initialize_viewer(options).inspect_err(|e| trace.failure("settings", e))?;
-        let started_at = Instant::now();
-        let link = connect::Link::initialize_session_identity(options, plan, primary, self.node_request.clone()).inspect_err(|e| trace.failure("credentials", e))?;
-        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
-        let dial = connect::start_connect(&runtime, options, link, trace.clone(), desktop.stop.clone());
-        // 窗口在主线程准备并运行，拨号任务与解码探测并行。回收端点之后再停运行时。
-        let result = connect::prepare_presentation(options, dial, trace, started_at, desktop);
-        runtime.shutdown_timeout(Duration::from_secs(2));
-        result
+        let primary = prepare::initialize_viewer(&self.options).inspect_err(|e| trace.failure("settings", e))?;
+        let context = ViewerContext { options: &self.options, desktop, trace, started_at: Instant::now() };
+        let link = connect::Link::initialize_session_identity(&self.options, plan, primary, self.node_request.clone())
+            .inspect_err(|e| context.trace.failure("credentials", e))?;
+        Ok(connect::PreparedViewer { context, link })
     }
 }
 
@@ -421,14 +417,14 @@ fn note_first_present(shown: bool, first: &Once, on_first: impl FnOnce()) {
 }
 
 fn send_rx_event(sh: &Shared, ev: rc_viewer::video_rx::RxEvent) -> bool {
-    sh.rx_events.lock().unwrap().as_ref().is_some_and(|tx| tx.send(ev).is_ok())
+    sh.controls.rx_events.lock().unwrap().as_ref().is_some_and(|tx| tx.send(ev).is_ok())
 }
 
 fn maybe_request_key(sh: &Shared, last_key_req: &mut Option<Instant>, now: Instant) {
     if last_key_req.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(300)) {
         *last_key_req = Some(now);
         if !send_rx_event(sh, rc_viewer::video_rx::RxEvent::RestartEpoch(None)) {
-            let _ = sh.ctrl.send(Msg::NeedKey { epoch: 0 });
+            let _ = sh.controls.ctrl.send(Msg::NeedKey { epoch: 0 });
         }
     }
 }

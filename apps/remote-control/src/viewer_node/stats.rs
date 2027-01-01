@@ -307,7 +307,7 @@ pub(super) async fn stats_loop(
     let mut last_reported_route: Option<(net::PathKind, Option<u64>)> = None;
     let mut direct_report = DirectReport::default();
     let mut session_epoch = 1u64;
-    let mut last_conn_id = sh.active_conn.lock().unwrap().stable_id();
+    let mut last_conn_id = sh.connection.current().stable_id();
     let mut host_sample_seq = 0u64;
     let mut stalled_since = None;
     let mut no_present_ticks = 0u32;
@@ -320,19 +320,19 @@ pub(super) async fn stats_loop(
         tick.tick().await;
         let window_ms = last_tick.elapsed().as_millis() as u64;
         last_tick = Instant::now();
-        if sh.quit.load(Ordering::Relaxed) || wstate.closed.load(Ordering::Relaxed) {
+        if sh.lifecycle.is_stopping() || wstate.closed.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let picture_age = sh.last_picture.lock().unwrap().map(|p| p.elapsed().as_secs_f64() * 1000.0);
+        let picture_age = sh.metrics.last_picture.lock().unwrap().map(|p| p.elapsed().as_secs_f64() * 1000.0);
         let age_str = picture_age.map_or_else(String::new, |a| format!("{a:.1}"));
-        let conn = sh.active_conn.lock().unwrap().clone();
+        let conn = sh.connection.current();
         let conn_id = conn.stable_id();
         if conn_id != last_conn_id {
             last_conn_id = conn_id;
             session_epoch += 1;
         }
-        let reconnecting = sh.reconnecting.load(Ordering::Relaxed) || match conn.close_reason() {
-            Some(reason) if privacy_rebind(&reason) || rejoin_for(&reason, sh.silent.load(Ordering::SeqCst)).is_some() => true,
+        let reconnecting = sh.connection.reconnecting.load(Ordering::Relaxed) || match conn.close_reason() {
+            Some(reason) if privacy_rebind(&reason) || rejoin_for(&reason, sh.connection.silent.load(Ordering::SeqCst)).is_some() => true,
             Some(_) => return Ok(()),
             None => false,
         };
@@ -349,8 +349,8 @@ pub(super) async fn stats_loop(
             }
             continue;
         }
-        let r = std::mem::take(&mut *sh.render.lock().unwrap());
-        let host_opt = sh.host.lock().unwrap().take();
+        let r = std::mem::take(&mut *sh.metrics.render.lock().unwrap());
+        let host_opt = sh.metrics.host.lock().unwrap().take();
         let host_seq_str = if host_opt.is_some() {
             host_sample_seq += 1;
             host_sample_seq.to_string()
@@ -359,16 +359,16 @@ pub(super) async fn stats_loop(
         };
         let host = host_opt.unwrap_or_default();
         let has_host = !host_seq_str.is_empty();
-        let inp = std::mem::take(&mut *sh.input_rtt.lock().unwrap());
+        let inp = std::mem::take(&mut *sh.metrics.input_rtt.lock().unwrap());
         let k = std::mem::take(&mut *counters.lock().unwrap());
         let (path, path_addr, path_rtt) = net::selected_path(&conn);
         if path_addr != last_path {
             log!("path now {path_addr} ({path_rtt:.0} ms); open: {}", net::describe_paths(&conn));
             // path_addr 仅用于检测变化；日志通过选中路径重新提取脱敏后的地址。
             if let Some((previous, _)) = last_reported_route {
-                sh.trace.record(|| tracing::info!(target: "route", previous = path_kind_code(previous),
+                sh.context.trace.record(|| tracing::info!(target: "route", previous = path_kind_code(previous),
                     current = path_kind_code(path), rtt_ms = %format_rtt_wire(path, path_rtt), "Connection route changed"));
-                connect::log_selected_route(&sh.trace, &conn);
+                connect::log_selected_route(&sh.context.trace, &conn);
             }
             last_path = path_addr;
         }
@@ -384,7 +384,7 @@ pub(super) async fn stats_loop(
             last_reported_route = Some(route_key);
             route_status(path, path_rtt);
         }
-        direct_report.observe(&conn, &sh.node_request);
+        direct_report.observe(&conn, &sh.context.node_request);
         let ms = |us: u32| us as f64 / 1000.0;
         let (host_ms, local_ms) = (percentile(&r.host_ms, 50.0), percentile(&r.local_ms, 50.0));
         // One way for a whole frame: its round trip minus the ack's way back.
@@ -400,8 +400,8 @@ pub(super) async fn stats_loop(
         let stream = wstate.stream_size();
         #[cfg(not(windows))]
         let stream = Some(*wstate.stream.lock().unwrap()).filter(|&(w, h)| w > 0 && h > 0);
-        let paused = sh.paused.load(Ordering::Relaxed);
-        let first_frame = *sh.startup.first_frame.lock().unwrap();
+        let paused = sh.presentation.paused.load(Ordering::Relaxed);
+        let first_frame = *sh.metrics.startup.first_frame.lock().unwrap();
         let degraded = paused
             || path == net::PathKind::Public
             || (path == net::PathKind::Relay && path_rtt.is_finite() && path_rtt >= 150.0);
@@ -429,32 +429,32 @@ pub(super) async fn stats_loop(
             first_frame,
             active_degrade_hint,
         );
-        let raw_hint = sh.hint.load(Ordering::Relaxed);
+        let raw_hint = sh.presentation.hint.load(Ordering::Relaxed);
         // 只复用每秒的统计快照。静态桌面没有新帧很常见，持续收到完整帧却不再呈现才报警。
-        let interval = if sh.trace.enabled(tracing::Level::TRACE) { 5 } else { 30 };
+        let interval = if sh.context.trace.enabled(tracing::Level::TRACE) { 5 } else { 30 };
         if t % interval == 0 {
-            sh.trace.record(|| tracing::debug!(target: "performance", path = path_kind_code(path), rtt_ms = %format_rtt_wire(path, path_rtt),
+            sh.context.trace.record(|| tracing::debug!(target: "performance", path = path_kind_code(path), rtt_ms = %format_rtt_wire(path, path_rtt),
                 fps = r.presented, bitrate_mbps = %format_args!("{mbps:.2}"), lost = k.lost, ready_frames = k.ready_frames,
                 decode_errors = r.errors, resolution = %stream.map_or_else(|| "unknown".into(), |(w, h)| format!("{w}x{h}")), paused, window_ms, "Session statistics"));
         }
         let monitoring = first_frame.is_some() && !paused && raw_hint == crate::proto::HINT_NONE
-            && !sh.waiting.load(Ordering::Relaxed) && !sh.reconnecting.load(Ordering::Relaxed)
+            && !sh.presentation.waiting.load(Ordering::Relaxed) && !sh.connection.reconnecting.load(Ordering::Relaxed)
             && wstate.focused.load(Ordering::Relaxed);
         if !monitoring || r.presented > 0 || k.ready_frames == 0 {
             no_present_ticks = 0;
             if !monitoring { stalled_since = None; }
             if r.presented > 0 && let Some(start) = stalled_since.take() {
-                sh.trace.record(|| tracing::info!(target: "performance", elapsed_ms = Instant::now().duration_since(start).as_millis(), "Presentation resumed"));
+                sh.context.trace.record(|| tracing::info!(target: "performance", elapsed_ms = Instant::now().duration_since(start).as_millis(), "Presentation resumed"));
             }
         } else {
             no_present_ticks += 1;
             if no_present_ticks == 3 && stalled_since.is_none() {
                 stalled_since = Some(Instant::now());
-                sh.trace.record(|| tracing::warn!(target: "performance", ready_frames = k.ready_frames, decode_errors = r.errors, "Frames received without presentation"));
+                sh.context.trace.record(|| tracing::warn!(target: "performance", ready_frames = k.ready_frames, decode_errors = r.errors, "Frames received without presentation"));
             }
         }
         let hint = hint_text(raw_hint);
-        let no_sas = sh.no_sas.lock().unwrap().is_some_and(|t| t.elapsed() < NO_SAS_SHOWN);
+        let no_sas = sh.presentation.no_sas.lock().unwrap().is_some_and(|t| t.elapsed() < NO_SAS_SHOWN);
         let shown = if no_sas && matches!(raw_hint, crate::proto::HINT_NONE | crate::proto::HINT_ELEVATED) {
             hint_text(crate::proto::HINT_NO_SAS)
         } else {
@@ -487,7 +487,7 @@ pub(super) async fn stats_loop(
         if let Some(f) = file.as_mut() {
             let state = if paused {
                 "paused"
-            } else if !sh.first_present.is_completed() {
+            } else if !sh.metrics.first_present.is_completed() {
                 "waiting_first"
             } else {
                 "active"

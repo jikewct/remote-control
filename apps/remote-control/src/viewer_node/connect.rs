@@ -1,4 +1,4 @@
-use super::session::run_session;
+use super::session::ConnectedViewer;
 use super::*;
 
 pub(super) struct Link {
@@ -159,13 +159,20 @@ pub(super) struct ViewerPresentation {
     pub title: String,
 }
 
-// 汇入 wait_for_connect 的是一组已开始准备的资源，解码能力仍可能在后台探测。
-struct ViewerResources {
-    trace: ViewerTrace,
-    started_at: Instant,
+/// 身份与 Host 路线已准备好，尚未打开端点。只有该阶段可以发起首拨。
+pub(super) struct PreparedViewer<'a> {
+    pub(super) context: ViewerContext<'a>,
+    pub(super) link: Link,
+}
+
+/// 拨号、输入和展示资源属于同一次启动，不能与另一次拨号的结果混用。
+pub(super) struct ConnectingViewer<'a> {
+    context: ViewerContext<'a>,
+    dial: InitialDialTask,
     settings: InitialDisplaySettings,
     input: ViewerInput,
     display: PreparedDisplay,
+    runtime: ViewerRuntime,
 }
 
 struct PreparedDisplay {
@@ -198,31 +205,93 @@ impl PreparedDisplay {
     }
 }
 
-pub(super) fn prepare_presentation(args: &ViewerOptions, dial: InitialDialTask<'_>, trace: ViewerTrace, started_at: Instant, desktop: ViewerDesktop) -> Result<()> {
-    trace.record(|| tracing::debug!(target: "session", view_only = args.view_only, detached = args.display.is_some(), "Preparing input queue and display resources"));
-    let title = args.name.clone().unwrap_or_else(|| args.endpoint_id.fmt_short().to_string());
+// 先回收拨号和会话资源，再关闭窗口、恢复线程绑定，最后限时关闭 Runtime。
+struct ViewerRuntime {
     #[cfg(windows)]
-    let quality = crate::quality::QualitySession::at(args.key.with_file_name("quality.txt"), &args.endpoint_id.to_string(), args.fps, args.mbps);
-    #[cfg(not(windows))]
-    let quality = crate::quality::current();
-    // 窗口与写任务共用这个时间原点，握手完成后仍可判断早期输入的年龄。
-    // 窗口与后台配置同步线程共用同一 QualitySession，不依赖线程当前绑定的设备。
-    let _ = quality.trace.set(trace.clone());
-    let epoch = Instant::now();
-    let (sender, receiver) = mpsc::unbounded_channel();
-    let control = CtrlTx::with_scroll(sender, epoch, quality.invert_scroll_flag(), args.view_only);
-    // Windows 窗口先持有发送端，唯一的接收端随 ViewerInput 交给控制写任务。
-    #[cfg(windows)]
-    let window_control = control.clone();
-    let input = ViewerInput { control, receiver, epoch };
+    window: Option<BoundWindow>,
+    runtime: Option<tokio::runtime::Runtime>,
+}
 
-    // 以下操作都要在对应窗口的上下文中执行，确保配置、日志和派生任务归属同一会话。
-    let run = |presentation: ViewerPresentation| {
+impl ViewerRuntime {
+    fn start() -> Result<Self> {
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+        Ok(Self {
+            #[cfg(windows)]
+            window: None,
+            runtime: Some(runtime),
+        })
+    }
+
+    fn get(&self) -> &tokio::runtime::Runtime {
+        self.runtime.as_ref().expect("runtime is only taken during drop")
+    }
+}
+
+impl Drop for ViewerRuntime {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        drop(self.window.take());
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_timeout(Duration::from_secs(2));
+        }
+    }
+}
+
+#[cfg(windows)]
+struct BoundWindow {
+    viewer: window::ViewerWindowHandle,
+    _binding: window::WindowContextGuard,
+}
+
+#[cfg(windows)]
+impl Drop for BoundWindow {
+    fn drop(&mut self) {
+        self.viewer.close();
+    }
+}
+
+impl<'a> PreparedViewer<'a> {
+    pub(super) fn start_connect(self) -> Result<ConnectingViewer<'a>> {
+        let Self { context, link } = self;
+        // 局部变量按逆序释放。准备窗口失败时，拨号任务先取消并等待端点回收。
+        let mut runtime = ViewerRuntime::start()?;
+        let dial = InitialDialTask::start(runtime.get(), &context, link);
+        let (settings, input, display) = context.prepare_presentation(&mut runtime)?;
+        Ok(ConnectingViewer { context, dial, settings, input, display, runtime })
+    }
+}
+
+impl ViewerContext<'_> {
+    fn prepare_presentation(&self, runtime: &mut ViewerRuntime) -> Result<(InitialDisplaySettings, ViewerInput, PreparedDisplay)> {
+        let args = self.options;
+        self.trace.record(|| tracing::debug!(target: "session", view_only = args.view_only, detached = args.display.is_some(), "Preparing input queue and display resources"));
+        let title = args.name.clone().unwrap_or_else(|| args.endpoint_id.fmt_short().to_string());
+        #[cfg(windows)]
+        let quality = crate::quality::QualitySession::at(args.key.with_file_name("quality.txt"), &args.endpoint_id.to_string(), args.fps, args.mbps);
+        #[cfg(not(windows))]
+        let quality = crate::quality::current();
+        // 窗口与写任务共用这个时间原点，握手完成后仍可判断早期输入的年龄。
+        // 窗口与后台配置同步线程共用同一 QualitySession，不依赖线程当前绑定的设备。
+        let _ = quality.trace.set(self.trace.clone());
+        let epoch = Instant::now();
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let control = CtrlTx::with_scroll(sender, epoch, quality.invert_scroll_flag(), args.view_only);
+        // Windows 窗口先持有发送端，唯一的接收端随 ViewerInput 交给控制写任务。
+        #[cfg(windows)]
+        let window_control = control.clone();
+        let input = ViewerInput { control, receiver, epoch };
+
+        #[cfg(windows)]
+        let presentation = runtime.create_window(args, &title, quality, window_control, &self.trace)?;
+        #[cfg(not(windows))]
+        let presentation = ViewerPresentation { title };
+
         // 在窗口上下文内设置终端目标，确保多窗口操作落到正确设备。
         let (key, id) = (args.key.clone(), args.endpoint_id);
-        let _ = local().terminal.set(Box::new(move || (desktop.open_terminal)(&key, id)));
+        let open_terminal = self.desktop.open_terminal;
+        let _ = local().terminal.set(Box::new(move || open_terminal(&key, id)));
         emit_event(ViewEvent::Connecting);
-        configure_viewer_window(args, desktop.viewer_command).inspect_err(|e| trace.failure("window_config", e))?;
+        configure_viewer_window(args, self.desktop.viewer_command).inspect_err(|e| self.trace.failure("window_config", e))?;
         // 先应用父窗口和分屏约束，再计算首次 Hello 的显示配置。
         let settings = prepare_initial_display_settings(args);
         let display = PreparedDisplay {
@@ -234,67 +303,59 @@ pub(super) fn prepare_presentation(args: &ViewerOptions, dial: InitialDialTask<'
             })),
         };
         // 此时网络任务可能已完成，也可能仍在绑定。统一在 wait_for_connect 中等待，避免分平台重复拨号。
-        trace.record(|| tracing::info!(target: "window", window_thread = cfg!(windows), "Input queue ready, decoder probe started"));
-        wait_for_connect(args, dial, ViewerResources { trace: trace.clone(), started_at, settings, input, display })
-    };
-    #[cfg(windows)]
-    {
-        // Windows 先建立窗口上下文，再由其中的回调进入共同流程。
-        run_with_viewer_window(args, &title, quality, window_control, &trace, run)
+        self.trace.record(|| tracing::info!(target: "window", window_thread = cfg!(windows), "Input queue ready, decoder probe started"));
+        Ok((settings, input, display))
     }
-    #[cfg(not(windows))]
-    // 其他平台此时只传标题，收到画面参数后才在主线程创建窗口。
-    run(ViewerPresentation { title: title.clone() })
 }
 
 #[cfg(windows)]
-fn run_with_viewer_window(
-    args: &ViewerOptions,
-    title: &str,
-    quality: Arc<crate::quality::QualitySession>,
-    control: CtrlTx,
-    trace: &ViewerTrace,
-    run: impl FnOnce(ViewerPresentation) -> Result<()>,
-) -> Result<()> {
-    // 远端尺寸尚未返回，先以零尺寸初始化输入状态；只读窗口不开放控制。
-    let state = WindowState::new(control, (0, 0), !args.view_only, false);
+impl ViewerRuntime {
+    fn create_window(
+        &mut self,
+        args: &ViewerOptions,
+        title: &str,
+        quality: Arc<crate::quality::QualitySession>,
+        control: CtrlTx,
+        trace: &ViewerTrace,
+    ) -> Result<ViewerPresentation> {
+        // 远端尺寸尚未返回，先以零尺寸初始化输入状态；只读窗口不开放控制。
+        let state = WindowState::new(control, (0, 0), !args.view_only, false);
 
-    let key = &args.key;
-    let instance = window::current_instance();
-    let audio = crate::audio::config::AudioSession::at(key.with_file_name("audio.txt"), &args.endpoint_id.to_string());
-    // 960×540 是启动占位尺寸。初始化回调在该窗口实例中绑定快捷键和父子关系。
-    let viewer = window::create_instance(instance, state.clone(), quality, audio, title, (960, 540), false, || {
-        window::init_hotkeys(key);
-        bind_window_display(args);
-    })
-    .inspect_err(|e| trace.failure("window_create", e))?;
-    // GPU 初始化失败和握手中断时也要关闭已创建的窗口。
-    struct CloseWindow(window::ViewerWindowHandle);
-    impl Drop for CloseWindow {
-        fn drop(&mut self) {
-            self.0.close();
-        }
+        let key = &args.key;
+        let instance = window::current_instance();
+        let audio = crate::audio::config::AudioSession::at(key.with_file_name("audio.txt"), &args.endpoint_id.to_string());
+        // 960×540 是启动占位尺寸。初始化回调在该窗口实例中绑定快捷键和父子关系。
+        let viewer = window::create_instance(instance, state.clone(), quality, audio, title, (960, 540), false, || {
+            window::init_hotkeys(key);
+            bind_window_display(args);
+        })
+        .inspect_err(|e| trace.failure("window_create", e))?;
+        // 先绑定再启动 GPU 探测。守卫随首拨、握手和运行阶段转移，所有提前返回共用清理路径。
+        self.window = Some(BoundWindow { viewer: viewer.clone(), _binding: viewer.bind() });
+        let renderer = super::decode::PreparedRenderer::start(viewer.clone(), None, None)
+            .inspect_err(|e| trace.failure("renderer_start", e))?;
+        Ok(ViewerPresentation { viewer, state, renderer })
     }
-    let _guard = CloseWindow(viewer.clone());
-    // 在同一实例中启动渲染线程并执行后续流程，保证读取的画质、音频和窗口状态一致。
-    viewer.with(|| {
-        let renderer =
-            super::decode::PreparedRenderer::start(viewer.clone(), None, None).inspect_err(|e| trace.failure("renderer_start", e))?;
-        run(ViewerPresentation { viewer: viewer.clone(), state, renderer })
-    })
 }
 
-fn wait_for_connect(args: &ViewerOptions, dial: InitialDialTask<'_>, resources: ViewerResources) -> Result<()> {
-    let runtime = dial.runtime;
-    let stop = dial.stop.clone();
-    let (route, attempt) = dial.wait().inspect_err(|e| resources.trace.failure("initial_dial_task", e))?;
-    // 会话正常退出由 after_session 关闭当前端点。握手或渲染失败也必须回收首拨端点。
-    let endpoint = route.ep.clone();
-    let result = after_connect(args, route, attempt, resources).and_then(|connected| run_session(runtime, args, connected, stop));
-    if result.is_err() && !endpoint.is_closed() {
-        runtime.block_on(close_endpoint(&endpoint));
+// 首拨任务交还端点后，由同步调用方兜底清理。服务交接后的新端点由会话负责。
+pub(super) struct InitialEndpoint {
+    endpoint: Endpoint,
+    runtime: ViewerRuntime,
+}
+
+impl InitialEndpoint {
+    pub(super) fn runtime(&self) -> &tokio::runtime::Runtime {
+        self.runtime.get()
     }
-    result
+}
+
+impl Drop for InitialEndpoint {
+    fn drop(&mut self) {
+        if !self.endpoint.is_closed() {
+            self.runtime().block_on(close_endpoint(&self.endpoint));
+        }
+    }
 }
 
 fn bind_window_display(args: &ViewerOptions) {
@@ -368,24 +429,23 @@ type InitialDialResult = Result<(Route, DialAttempt)>;
 
 // 同步窗口线程持有首拨任务。成功后由会话接管端点，
 // 窗口提前退出则由 Drop 通知任务停止，并回收可能已完成的结果。
-pub(super) struct InitialDialTask<'a> {
-    stop: watch::Receiver<bool>,
-    runtime: &'a tokio::runtime::Runtime,
+struct InitialDialTask {
+    runtime: tokio::runtime::Handle,
     task: tokio::task::JoinHandle<InitialDialResult>,
     cancel: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
-impl InitialDialTask<'_> {
-    fn wait(mut self) -> InitialDialResult {
+impl InitialDialTask {
+    fn wait(&mut self, stop: &watch::Receiver<bool>) -> InitialDialResult {
         // while_open 返回取消错误时保留 cancel。任务已返回时必须先解除清理，避免重复等待。
-        let result = self.runtime.block_on(while_open(&self.stop, None, &mut self.task))?;
+        let result = self.runtime.block_on(while_open(stop, None, &mut self.task))?;
         // 任务已经被等待过，取走取消发送端让析构函数跳过二次等待，包括任务返回错误的情况。
         self.cancel.take();
         result.map_err(|e| anyhow!("initial dial task failed: {e}"))?
     }
 }
 
-impl Drop for InitialDialTask<'_> {
+impl Drop for InitialDialTask {
     fn drop(&mut self) {
         let Some(cancel) = self.cancel.take() else { return };
         // 析构时先通知取消，再等待任务交还资源。不能仅丢弃 JoinHandle，否则任务仍可能继续运行。
@@ -460,43 +520,41 @@ pub(super) fn log_selected_route(trace: &ViewerTrace, conn: &Connection) {
     }
 }
 
-pub(super) fn start_connect<'a>(
-    runtime: &'a tokio::runtime::Runtime,
-    args: &ViewerOptions,
-    link: Link,
-    trace: ViewerTrace,
-    stop: watch::Receiver<bool>,
-) -> InitialDialTask<'a> {
-    let relay_only = !link.own().is_empty() && crate::quality::load(&args.key.with_file_name("quality.txt"), &args.endpoint_id.to_string()).is_some_and(|choice| choice.relay_only);
+impl InitialDialTask {
+    fn start(runtime: &tokio::runtime::Runtime, context: &ViewerContext<'_>, link: Link) -> Self {
+        let args = context.options;
+        let trace = context.trace.clone();
+        let relay_only = !link.own().is_empty() && crate::quality::load(&args.key.with_file_name("quality.txt"), &args.endpoint_id.to_string()).is_some_and(|choice| choice.relay_only);
 
-    // 一个取消信号同时覆盖端点绑定和实际拨号，发送端由 InitialDialTask 持有。
-    let (cancel, mut cancelled) = tokio::sync::oneshot::channel();
-    let task = runtime.spawn(crate::session_log::task(async move {
-        trace.record(|| tracing::debug!(target: "task", "Initial dial task started"));
-        let bind_start = Instant::now();
-        trace.record(|| tracing::debug!(target: "dial", relay_only, "Preparing dial endpoint"));
-        // 第一次选择借用接收端，以便绑定成功之后仍能在第二次选择中监听同一信号。
-        let endpoint = tokio::select! {
-            _ = &mut cancelled => bail!(ViewerClosed),
-            endpoint = link.open(relay_only) => endpoint?,
-        };
-        trace.record(|| tracing::info!(target: "dial", elapsed_ms = bind_start.elapsed().as_millis(), "Endpoint ready"));
-        let mut route = Route { link, ep: endpoint, relay_only };
-        // 取消覆盖首次拨号、刷新 Host 以及换端点后的重拨，始终回收最后一个端点。
-        let result = tokio::select! {
-            biased;
-            _ = cancelled => Err(anyhow!(ViewerClosed)),
-            result = dial_initial_route(&mut route, &trace) => result,
-        };
-        match result {
-            Ok(attempt) => Ok((route, attempt)),
-            Err(error) => {
-                close_endpoint(&route.ep).await;
-                Err(error)
+        // 一个取消信号同时覆盖端点绑定和实际拨号，发送端由 InitialDialTask 持有。
+        let (cancel, mut cancelled) = tokio::sync::oneshot::channel();
+        let task = runtime.spawn(crate::session_log::task(async move {
+            trace.record(|| tracing::debug!(target: "task", "Initial dial task started"));
+            let bind_start = Instant::now();
+            trace.record(|| tracing::debug!(target: "dial", relay_only, "Preparing dial endpoint"));
+            // 第一次选择借用接收端，以便绑定成功之后仍能在第二次选择中监听同一信号。
+            let endpoint = tokio::select! {
+                _ = &mut cancelled => bail!(ViewerClosed),
+                endpoint = link.open(relay_only) => endpoint?,
+            };
+            trace.record(|| tracing::info!(target: "dial", elapsed_ms = bind_start.elapsed().as_millis(), "Endpoint ready"));
+            let mut route = Route { link, ep: endpoint, relay_only };
+            // 取消覆盖首次拨号、刷新 Host 以及换端点后的重拨，始终回收最后一个端点。
+            let result = tokio::select! {
+                biased;
+                _ = cancelled => Err(anyhow!(ViewerClosed)),
+                result = dial_initial_route(&mut route, &trace) => result,
+            };
+            match result {
+                Ok(attempt) => Ok((route, attempt)),
+                Err(error) => {
+                    close_endpoint(&route.ep).await;
+                    Err(error)
+                }
             }
-        }
-    }));
-    InitialDialTask { stop, runtime, task, cancel: Some(cancel) }
+        }));
+        Self { runtime: runtime.handle().clone(), task, cancel: Some(cancel) }
+    }
 }
 
 // 首拨只补一次。指定中转测试不允许绕过指定线路，普通中转失败则恢复自动选路。
@@ -555,61 +613,78 @@ fn initial_hello_capabilities(args: &ViewerOptions, hevc_caps: Result<u8>) -> u8
     caps
 }
 
-fn after_connect(
-    args: &ViewerOptions,
-    route: Route,
-    attempt: DialAttempt,
-    resources: ViewerResources,
-) -> Result<super::session::ConnectedViewer> {
-    let ViewerResources { trace, started_at, settings, input, display } = resources;
-    let DialAttempt { retried, started_at: dial_start, outcome, funnel } = attempt;
-    // 最终仍未连通时直接返回，不再等待解码线程或发送 Hello。
-    let conn = connection_from_dial_result(outcome).inspect_err(|e| trace.failure("quic_connect", e))?;
-    // 拨号耗时从发起 QUIC 请求算起，排除端点准备时间。
-    let connected_at = Instant::now();
-    let dial_ms = connected_at.duration_since(dial_start).as_millis() as u64;
-    // 记录握手前的路径快照；首帧显示时会再次取样，两者可能因 QUIC 路径迁移而不同。
-    let (init_path, _, init_rtt_ms) = net::selected_path(&conn);
-    trace.record(|| {
-        tracing::info!(target: "dial", path = path_kind_code(init_path), rtt_ms = %format_rtt_wire(init_path, init_rtt_ms),
-        elapsed_ms = dial_ms, retried, "QUIC connection established")
-    });
-    // t_start 是窗口启动时间，dial_at 是首拨起点。
-    let mut initial_dial = InitialDial {
-        dial_at: dial_start,
-        capability_wait: Duration::ZERO,
-        t_start: started_at,
-        dial_ms,
-        connected_at,
-        init_path,
-        init_rtt_ms,
-        funnel,
-        retried,
-    };
-
-    // 现在才等待解码能力，探测与网络并行的部分不计入额外等待时间。
-    let (presentation, hevc_caps) = display.resolve_decoder(&mut initial_dial);
-    if hevc_caps.is_err() {
-        trace.record(|| tracing::warn!(target: "render", "Decoder probe failed, falling back to H.264"));
+impl<'a> ConnectingViewer<'a> {
+    pub(super) fn wait_for_connect(mut self) -> Result<ConnectedViewer<'a>> {
+        let (route, attempt) = self.dial.wait(&self.context.desktop.stop)
+            .inspect_err(|e| self.context.trace.failure("initial_dial_task", e))?;
+        self.after_connect(route, attempt)
     }
-    let caps = initial_hello_capabilities(args, hevc_caps);
-    trace.record(
-        || tracing::debug!(target: "handshake", caps, wait_ms = initial_dial.capability_wait.as_millis(), "Handshake capabilities ready"),
-    );
-    // 将会话公钥的设备证明和窗口能力装入同一条 Hello。
-    trace.record(|| tracing::debug!(target: "handshake", primary = args.display.is_none(), view_only = args.view_only,
-        fps = settings.quality.fps, auto_fps = settings.quality.auto_fps, max_kbps = settings.quality.kbps, short_side = settings.quality.short,
-        yuv444 = settings.quality.yuv444, hevc = caps & CAN_HEVC != 0, hevc444 = caps & CAN_HEVC444 != 0, "Preparing Desktop Hello"));
-    let hello = desktop_hello(caps, route.link.proof(), settings.quality, settings.display, settings.restore);
-    // 日志记录的是 QUIC 建连时刻的路径和往返延迟，此时尚未确认主机接受了桌面请求。
-    log!(
-        "viewer startup: QUIC connected in {dial_ms} ms via {} (rtt {}), funnel: [{}]",
-        net::path_label(init_path),
-        format_rtt_log(init_path, init_rtt_ms),
-        format_dial_funnel(&initial_dial.funnel, retried)
-    );
-    // 连接、首个握手请求和统计必须来自同一次拨号。
-    Ok(super::session::ConnectedViewer { trace, route, conn, initial_dial, first_hello: hello, caps, input, presentation })
+
+    // 首拨结果只在此处与当前窗口的解码能力汇合。成功返回时已经具备发送 Hello 的全部资源。
+    fn after_connect(self, route: Route, attempt: DialAttempt) -> Result<ConnectedViewer<'a>> {
+        // 先接管端点，后取出展示资源。首拨失败时先释放渲染准备对象，再解绑窗口并停运行时。
+        let endpoint = InitialEndpoint { runtime: self.runtime, endpoint: route.ep.clone() };
+        let Self { context, settings, input, display, .. } = self;
+        let (args, trace) = (context.options, &context.trace);
+        let DialAttempt { retried, started_at: dial_start, outcome, funnel } = attempt;
+        // 最终仍未连通时直接返回，不再等待解码线程或发送 Hello。
+        let conn = connection_from_dial_result(outcome).inspect_err(|e| trace.failure("quic_connect", e))?;
+        // 拨号耗时从发起 QUIC 请求算起，排除端点准备时间。
+        let connected_at = Instant::now();
+        let dial_ms = connected_at.duration_since(dial_start).as_millis() as u64;
+        // 记录握手前的路径快照；首帧显示时会再次取样，两者可能因 QUIC 路径迁移而不同。
+        let (init_path, _, init_rtt_ms) = net::selected_path(&conn);
+        trace.record(|| {
+            tracing::info!(target: "dial", path = path_kind_code(init_path), rtt_ms = %format_rtt_wire(init_path, init_rtt_ms),
+            elapsed_ms = dial_ms, retried, "QUIC connection established")
+        });
+        // t_start 是窗口启动时间，dial_at 是首拨起点。
+        let mut initial_dial = InitialDial {
+            dial_at: dial_start,
+            capability_wait: Duration::ZERO,
+            t_start: context.started_at,
+            dial_ms,
+            connected_at,
+            init_path,
+            init_rtt_ms,
+            funnel,
+            retried,
+        };
+
+        // 现在才等待解码能力，探测与网络并行的部分不计入额外等待时间。
+        let (presentation, hevc_caps) = display.resolve_decoder(&mut initial_dial);
+        if hevc_caps.is_err() {
+            trace.record(|| tracing::warn!(target: "render", "Decoder probe failed, falling back to H.264"));
+        }
+        let caps = initial_hello_capabilities(args, hevc_caps);
+        trace.record(
+            || tracing::debug!(target: "handshake", caps, wait_ms = initial_dial.capability_wait.as_millis(), "Handshake capabilities ready"),
+        );
+        // 将会话公钥的设备证明和窗口能力装入同一条 Hello。
+        trace.record(|| tracing::debug!(target: "handshake", primary = args.display.is_none(), view_only = args.view_only,
+            fps = settings.quality.fps, auto_fps = settings.quality.auto_fps, max_kbps = settings.quality.kbps, short_side = settings.quality.short,
+            yuv444 = settings.quality.yuv444, hevc = caps & CAN_HEVC != 0, hevc444 = caps & CAN_HEVC444 != 0, "Preparing Desktop Hello"));
+        let hello = desktop_hello(caps, route.link.proof(), settings.quality, settings.display, settings.restore);
+        // 日志记录的是 QUIC 建连时刻的路径和往返延迟，此时尚未确认主机接受了桌面请求。
+        log!(
+            "viewer startup: QUIC connected in {dial_ms} ms via {} (rtt {}), funnel: [{}]",
+            net::path_label(init_path),
+            format_rtt_log(init_path, init_rtt_ms),
+            format_dial_funnel(&initial_dial.funnel, retried)
+        );
+        // 连接、首个握手请求和统计必须来自同一次拨号。
+        Ok(ConnectedViewer {
+            endpoint,
+            context,
+            route,
+            conn,
+            initial_dial,
+            first_hello: hello,
+            caps,
+            input,
+            presentation,
+        })
+    }
 }
 
 /// The connection's endpoint and 线路, replaced when 线路 changes.
@@ -671,3 +746,29 @@ impl Route {
 
 mod probes;
 pub(super) use probes::{watch_lan_upgrade, watch_public_pause};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iroh::endpoint::{RelayMode, presets};
+
+    #[test]
+    fn dropping_initial_endpoint_before_session_closes_it() -> Result<()> {
+        let runtime = ViewerRuntime::start()?;
+        let endpoint = runtime.get().block_on(async {
+            Endpoint::builder(presets::Minimal)
+                .relay_mode(RelayMode::Disabled)
+                .clear_ip_transports()
+                .bind_addr("127.0.0.1:0")?
+                .bind()
+                .await
+                .map_err(anyhow::Error::from)
+        })?;
+        // 保留另一份句柄，确认提前返回时主动关闭了端点，而非等待最后一个句柄析构。
+        let guard = InitialEndpoint { runtime, endpoint: endpoint.clone() };
+        assert!(!endpoint.is_closed());
+        drop(guard);
+        assert!(endpoint.is_closed());
+        Ok(())
+    }
+}

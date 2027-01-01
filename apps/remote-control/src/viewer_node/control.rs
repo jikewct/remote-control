@@ -151,6 +151,7 @@ impl DpiRestore {
 
 
 pub(super) fn spawn_ctrl_read(
+    tasks: &mut tokio::task::JoinSet<()>,
     rt: &tokio::runtime::Handle,
     sh: Arc<Shared>,
     frames: Arc<FrameQueue>,
@@ -159,10 +160,10 @@ pub(super) fn spawn_ctrl_read(
     info_tx: mpsc::UnboundedSender<(u32, u32, String)>,
     pause_route: Option<(Endpoint, Connection)>,
     input: bool,
-) -> (AbortHandle, watch::Receiver<u8>, Arc<Mutex<DpiRestore>>) {
+) -> (watch::Receiver<u8>, Arc<Mutex<DpiRestore>>) {
     let device = input.then(crate::quality::current_device_id).flatten();
     let dpi = Arc::new(Mutex::new(DpiRestore {
-        desktop_resolution: sh.desktop_resolution,
+        desktop_resolution: sh.context.desktop_resolution,
         resolution_supported: None,
         resolution_connected: false,
         #[cfg(win_mac_desktop)]
@@ -175,17 +176,17 @@ pub(super) fn spawn_ctrl_read(
     // The ack must belong to this exact reader, never a failed/replaced attempt.
     let (ack, lock_keys) = watch::channel(0);
     let mouse_stream = window::game_mouse::begin_hint_stream();
-    let reader = sh.paused.begin_reader();
+    let reader = sh.presentation.paused.begin_reader();
     let notify_pause = pause_route.map(|(ep, conn)| {
         let (tx, rx) = tokio::sync::watch::channel((false, 0));
-        rt.spawn(crate::session_log::task(watch_public_pause(ep, conn, rx, sh.node_request.clone(), sh.trace.clone())));
+        tasks.spawn_on(crate::session_log::task(watch_public_pause(ep, conn, rx, sh.context.node_request.clone(), sh.context.trace.clone())), rt);
         tx
     });
-    let task = rt.spawn(crate::session_log::task(async move {
-        sh.trace.record(|| tracing::debug!(target: "task", "Control reader started"));
+    tasks.spawn_on(crate::session_log::task(async move {
+        sh.context.trace.record(|| tracing::debug!(target: "task", "Control reader started"));
         let mut missing_pin = None;
         while let Ok(m) = read_msg(&mut recv).await {
-            *sh.last_heard.lock().unwrap() = Instant::now();
+            sh.connection.note_activity();
             // A reopened capture can have the same size on another desktop.
             // Only visible host-local positions are moves; hiding the overlay
             // in response to our own input must not defeat click deduplication.
@@ -196,13 +197,13 @@ pub(super) fn spawn_ctrl_read(
             match m {
                 Msg::LockKeysReady { supported } if input => { ack.send_replace(supported); }
                 Msg::Info { width, height, encoder, streaming: s } => {
-                    sh.waiting.store(false, Ordering::SeqCst);
+                    sh.presentation.waiting.store(false, Ordering::SeqCst);
                     {
                         let mut dpi = reader_dpi.lock().unwrap();
                         dpi.resolution_supported = Some(s.desktop_resolution_supported);
-                        dpi.request_desktop_resolution(&sh.ctrl);
+                        dpi.request_desktop_resolution(&sh.controls.ctrl);
                     }
-                    let _ = sh.startup.info.set(Instant::now());
+                    let _ = sh.metrics.startup.info.set(Instant::now());
                     local().popouts.store(s.detached_display_supported, Ordering::Release);
                     local().private_switch.store(s.private_primary_switch, Ordering::Release);
                     log!(
@@ -211,25 +212,25 @@ pub(super) fn spawn_ctrl_read(
                         s.max_kbps as f64 / 1000.0,
                         if s.yuv444 { "4:4:4" } else if s.can444 { "4:2:0 (4:4:4 on offer)" } else { "4:2:0" }
                     );
-                    sh.trace.record(|| tracing::debug!(target: "stream", source = "host", width, height, fps_limit = s.fps,
+                    sh.context.trace.record(|| tracing::debug!(target: "stream", source = "host", width, height, fps_limit = s.fps,
                         max_kbps = s.max_kbps, yuv444 = s.yuv444, can444 = s.can444, encoder = encoder.as_str(), "Host stream parameters updated"));
                     crate::quality::set_streaming((width as u32, height as u32), s);
                     let _ = info_tx.send((width as u32, height as u32, encoder));
                 }
                 Msg::Stats(s) => {
-                    *sh.host.lock().unwrap() = Some(s);
+                    *sh.metrics.host.lock().unwrap() = Some(s);
                 }
                 Msg::Waiting => {
-                    sh.trace.record(|| tracing::info!(target: "session", "Waiting for host approval"));
-                    if sh.waiting.swap(true, Ordering::SeqCst) { continue; }
-                    sh.startup.saw_waiting.store(true, Ordering::Relaxed);
+                    sh.context.trace.record(|| tracing::info!(target: "session", "Waiting for host approval"));
+                    if sh.presentation.waiting.swap(true, Ordering::SeqCst) { continue; }
+                    sh.metrics.startup.saw_waiting.store(true, Ordering::Relaxed);
                     log!("the host asks its user");
                     status("waiting");
                 }
                 Msg::Paused { on } => {
-                    sh.trace.record(|| tracing::info!(target: "session", paused = on, "Host pause state changed"));
+                    sh.context.trace.record(|| tracing::info!(target: "session", paused = on, "Host pause state changed"));
                     if on {
-                        sh.startup.saw_paused.store(true, Ordering::Relaxed);
+                        sh.metrics.startup.saw_paused.store(true, Ordering::Relaxed);
                     }
                     if let Some(tx) = &notify_pause {
                         tx.send_if_modified(|(old, n)| {
@@ -239,35 +240,35 @@ pub(super) fn spawn_ctrl_read(
                             true
                         });
                     }
-                    sh.paused.set(reader, on, |line| {
+                    sh.presentation.paused.set(reader, on, |line| {
                         log!("picture {}", if on { "paused by the host: only a public relay between us" } else { "goes on" });
                         status(line);
                     });
                 }
                 Msg::Hint { what } if what == crate::proto::HINT_NO_SAS => {
                     log!("the host could not press Ctrl+Alt+Del (no service there)");
-                    *sh.no_sas.lock().unwrap() = Some(Instant::now());
+                    *sh.presentation.no_sas.lock().unwrap() = Some(Instant::now());
                 }
                 Msg::Hint { what } => {
                     log!("host hint: {}", hint_text(what).map_or("picture back", |t| t.0));
-                    sh.hint.store(what, Ordering::SeqCst);
+                    sh.presentation.hint.store(what, Ordering::SeqCst);
                     window::set_no_display(what == crate::proto::HINT_NO_DISPLAY);
                     #[cfg(win_mac_desktop)]
                     if what == crate::proto::HINT_LOCKED {
-                        reader_dpi.lock().unwrap().unlock.on_hint(what, &sh.ctrl);
+                        reader_dpi.lock().unwrap().unlock.on_hint(what, &sh.controls.ctrl);
                     }
                 }
                 Msg::Pong { t_us } => {
-                    sh.input_rtt.lock().unwrap().push(now_us().saturating_sub(t_us) as f64 / 1000.0)
+                    sh.metrics.input_rtt.lock().unwrap().push(now_us().saturating_sub(t_us) as f64 / 1000.0)
                 }
-                Msg::ProbeReply { x, y } => sh.probe.lock().unwrap().push((x, y)),
+                Msg::ProbeReply { x, y } => sh.metrics.probe.lock().unwrap().push((x, y)),
                 Msg::Desktop { name } => log!("host desktop: {name}"),
                 Msg::Monitors { list, current } => {
                     // Legacy hosts can still send a transitional roster. Ignore it
                     // before changing the menu, saving preferences, or closing a pop-out.
                     // A Mac's privacy screen covers its real displays, so its list stays real.
                     if !crate::monitors::roster_allowed(window::privacy_physical(), &list) { continue; }
-                    sh.trace.record(|| tracing::debug!(target: "display", count = list.len(), current, "Host displays updated"));
+                    sh.context.trace.record(|| tracing::debug!(target: "display", count = list.len(), current, "Host displays updated"));
                     let names: Vec<String> = list
                         .iter()
                         .map(|m| format!("{} {}x{} at ({}, {})", m.name, m.width, m.height, m.x, m.y))
@@ -289,7 +290,7 @@ pub(super) fn spawn_ctrl_read(
                         }
                         pin => {
                             if pin.as_deref().is_some_and(|id| list.get(current as usize).is_some_and(|m| m.id == id))
-                                && !sh.reconnecting.load(Ordering::Acquire)
+                                && !sh.connection.reconnecting.load(Ordering::Acquire)
                                 && missing_pin.take() == Some(local().picture_epoch.load(Ordering::Acquire))
                             {
                                 #[cfg(windows)]
@@ -297,7 +298,7 @@ pub(super) fn spawn_ctrl_read(
                                 popout_picture_wait(false);
                                 frames.wake();
                             }
-                            reader_dpi.lock().unwrap().observe(&list, &sh.ctrl);
+                            reader_dpi.lock().unwrap().observe(&list, &sh.controls.ctrl);
                             window::set_monitors(current as usize, &list);
                         }
                     }
@@ -314,12 +315,12 @@ pub(super) fn spawn_ctrl_read(
                     window::set_vdriver_status(status, error);
                 }
                 Msg::GamepadRumble { slot, large_motor, small_motor } => {
-                    if let Some(gp) = sh.gamepad.lock().unwrap().as_ref() {
+                    if let Some(gp) = sh.controls.gamepad.lock().unwrap().as_ref() {
                         gp.rumble(slot, large_motor, small_motor);
                     }
                 }
                 Msg::GamepadDriverStatus { status, error } => {
-                    sh.gamepad_ready.store(true, Ordering::Release);
+                    sh.controls.gamepad_ready.store(true, Ordering::Release);
                     match status {
                         crate::proto::GDRIVER_NOT_INSTALLED => {
                             log!("gamepad: host ViGEmBus driver not installed ({error})");
@@ -339,7 +340,7 @@ pub(super) fn spawn_ctrl_read(
                     }
                 }
                 Msg::DesktopResolutionResult { width, height, error } => {
-                    sh.trace.record(|| if error.is_empty() { tracing::info!(target: "display", width, height, "Desktop resolution applied") } else { tracing::warn!(target: "display", width, height, "Desktop resolution change failed") });
+                    sh.context.trace.record(|| if error.is_empty() { tracing::info!(target: "display", width, height, "Desktop resolution applied") } else { tracing::warn!(target: "display", width, height, "Desktop resolution change failed") });
                     if error.is_empty() {
                         log!("desktop resolution applied: {width}x{height}");
                     } else {
@@ -364,7 +365,7 @@ pub(super) fn spawn_ctrl_read(
                     window::set_privacy_screen(on, error, allowed, physical);
                     publish_popout_scope(true);
                     if allowed && !window::detached() {
-                        let _ = sh.ctrl.send(Msg::SetLockOnDisconnect {
+                        let _ = sh.controls.ctrl.send(Msg::SetLockOnDisconnect {
                             on: crate::quality::lock_on_disconnect(),
                         });
                     }
@@ -388,8 +389,8 @@ pub(super) fn spawn_ctrl_read(
                     reader_dpi.lock().unwrap().unlock.on_lock_state(
                         locked,
                         can_unlock,
-                        sh.hint.load(Ordering::Acquire),
-                        &sh.ctrl,
+                        sh.presentation.hint.load(Ordering::Acquire),
+                        &sh.controls.ctrl,
                     );
                 }
                 Msg::UnlockResult { ok, reason } => {
@@ -406,52 +407,10 @@ pub(super) fn spawn_ctrl_read(
                 _ => {}
             }
         }
-    }))
-    .abort_handle();
-    (task, lock_keys, dpi)
+    }), rt);
+    (lock_keys, dpi)
 }
 
-pub(super) fn spawn_watchdog(
-    rt: &tokio::runtime::Handle, sh: Arc<Shared>, conn: Connection, mut first: rc_viewer::session::FirstVideo,
-) -> AbortHandle {
-    rt.spawn(crate::session_log::task(async move {
-        let mut tick = tokio::time::interval(Duration::from_millis(250));
-        loop {
-            tick.tick().await;
-            if conn.close_reason().is_some() || sh.quit.load(Ordering::Relaxed) { break; }
-            let quiet = sh.last_heard.lock().unwrap().elapsed();
-            if quiet >= HOST_SILENT {
-                sh.trace.record(|| tracing::warn!(target: "performance", quiet_ms = quiet.as_millis(), "Host silent"));
-                log!("nothing from the host for {:.1} s: closing", quiet.as_secs_f64());
-                sh.silent.store(true, Ordering::SeqCst);
-                conn.close(0u32.into(), b"host silent");
-                break;
-            }
-            let now = tokio::time::Instant::now();
-            // This watchdog starts only after admission; Waiting can precede a late Info.
-            let paused = sh.paused.load(Ordering::SeqCst) || local().picture_epoch.load(Ordering::Acquire) & 1 != 0;
-            if first.deadline(paused, sh.hint.load(Ordering::SeqCst), now).is_some_and(|due| now >= due) {
-                sh.trace.record(|| tracing::warn!(target: "performance", "First video frame timed out"));
-                let why = tr("已连接，但 10 秒内未收到完整视频帧", "Connected, but no complete video frame arrived in 10s");
-                conn.close(0u32.into(), b"no first video frame");
-                closed_status(why.to_owned());
-                crate::toolbar::closed(why);
-                tokio::time::sleep(CLOSED_NOTICE).await;
-                window::close();
-                break;
-            }
-        }
-    }))
-    .abort_handle()
-}
-
-/// The host answers the pings every 200 ms; this long without a word, it is
-/// gone. Home WiFi stalls for up to about 1 s (phase 0, P1-1), so 6 s is
-/// several stalls back to back. QUIC's idle timeout is longer
-/// (`net::IDLE_TIMEOUT`) and comes later still for a killed host: noq restarts
-/// the idle timer when a packet goes out on a path that heard something since
-/// its last send, and iroh keeps trying paths.
-const HOST_SILENT: Duration = Duration::from_secs(6);
 
 pub(super) fn coalesce_ctrl(batch: &mut Vec<StampedMsg>) {
     use rc_viewer::control::{InputCoalescer, WheelPolicy};

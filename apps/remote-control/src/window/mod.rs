@@ -779,12 +779,30 @@ pub(super) fn ui_message(hwnd: HWND, msg: u32) -> bool {
 #[derive(Clone)]
 pub struct ViewerWindowHandle(Arc<WindowInstance>);
 
+/// 绑定只对当前线程有效。Rc 标记禁止把恢复动作移交给其他线程。
+#[must_use]
+pub(crate) struct WindowContextGuard {
+    previous: Option<Arc<WindowInstance>>,
+    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl Drop for WindowContextGuard {
+    fn drop(&mut self) {
+        BOUND.set(self.previous.take());
+    }
+}
+
 impl ViewerWindowHandle {
-    /// Scope synchronous session callbacks on worker threads; UI-only functions still belong on the UI thread.
+    pub(crate) fn bind(&self) -> WindowContextGuard {
+        WindowContextGuard {
+            previous: BOUND.replace(Some(self.0.clone())),
+            _thread: std::marker::PhantomData,
+        }
+    }
+
+    /// 同步回调退出时恢复调用线程之前绑定的窗口。
     pub fn with<R>(&self, f: impl FnOnce() -> R) -> R {
-        struct Restore(Option<Arc<WindowInstance>>);
-        impl Drop for Restore { fn drop(&mut self) { BOUND.set(self.0.take()); } }
-        let _restore = Restore(BOUND.replace(Some(self.0.clone())));
+        let _binding = self.bind();
         f()
     }
 
@@ -857,6 +875,24 @@ mod instance_tests {
     use super::*;
     use crate::{audio::config::AudioSession, proto::{MonitorDesc, Streaming}, quality::QualitySession};
     use std::{path::Path, sync::atomic::Ordering::Acquire, time::Instant};
+
+    #[test]
+    fn viewer_binding_restores_previous_instance_on_early_return() {
+        fn fail(view: &ViewerWindowHandle) -> Result<()> {
+            let _binding = view.bind();
+            assert!(Arc::ptr_eq(&current_instance(), &view.0));
+            anyhow::bail!("cancelled")
+        }
+
+        let original = current_instance();
+        let outer = ViewerWindowHandle(new_instance());
+        let inner = ViewerWindowHandle(new_instance());
+        outer.with(|| {
+            assert!(fail(&inner).is_err());
+            assert!(Arc::ptr_eq(&current_instance(), &outer.0));
+        });
+        assert!(Arc::ptr_eq(&current_instance(), &original));
+    }
 
     fn open(dir: &Path, device: &str) -> (ViewerWindowHandle, Arc<WindowState>) {
         let quality = QualitySession::at(dir.join("quality.txt"), device, None, None);

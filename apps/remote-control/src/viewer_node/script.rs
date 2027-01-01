@@ -2,17 +2,17 @@
 use super::*;
 
 /// Moves the host's pointer to a few points and reports where it landed.
-async fn run_probe(sh: &Shared) {
+async fn run_probe(ctrl: &CtrlTx, metrics: &SessionMetrics) {
     let points = [(0.1, 0.1), (0.5, 0.5), (0.9, 0.2), (0.25, 0.85), (0.999, 0.999)];
     let mut worst: f64 = 0.0;
     for (fx, fy) in points {
         let (x, y) = ((fx * 65535.0) as u16, (fy * 65535.0) as u16);
-        sh.probe.lock().unwrap().clear();
-        let _ = sh.ctrl.send(Msg::Probe { x, y });
+        metrics.probe.lock().unwrap().clear();
+        let _ = ctrl.send(Msg::Probe { x, y });
         let mut reply = None;
         for _ in 0..50 {
             tokio::time::sleep(Duration::from_millis(20)).await;
-            if let Some(p) = sh.probe.lock().unwrap().first().copied() {
+            if let Some(p) = metrics.probe.lock().unwrap().first().copied() {
                 reply = Some(p);
                 break;
             }
@@ -37,7 +37,7 @@ async fn run_probe(sh: &Shared) {
 /// Runs the lines of `--script` as they are appended (see `ViewerOptions::script`).
 pub(super) async fn script_loop(sh: &Shared, frames: &FrameQueue, path: &std::path::Path) {
     let mut done = 0usize;
-    while !sh.quit.load(Ordering::Relaxed) {
+    while !sh.lifecycle.is_stopping() {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let Ok(text) = std::fs::read_to_string(path) else { continue };
         let lines: Vec<&str> = text.split_inclusive('\n').filter(|l| l.ends_with('\n')).collect();
@@ -80,19 +80,19 @@ async fn script_line(sh: &Shared, frames: &FrameQueue, line: &str) {
     let pos = |i: usize| f.get(i)?.parse::<f64>().ok().map(|v| (v.clamp(0.0, 1.0) * 65535.0).round() as u16);
     let pause = || tokio::time::sleep(Duration::from_millis(40));
     let command = f.first().copied();
-    if sh.ctrl.view_only && matches!(command, Some("move" | "click" | "keys" | "sas" | "probe" | "privacy")) {
+    if sh.controls.ctrl.view_only && matches!(command, Some("move" | "click" | "keys" | "sas" | "probe" | "privacy")) {
         log!("script: input disabled in view-only session");
         return;
     }
     let ok = match command {
         Some(cmd @ ("move" | "click")) => match (pos(1), pos(2)) {
             (Some(x), Some(y)) => {
-                let _ = sh.ctrl.send(Msg::MouseMove { x, y });
+                let _ = sh.controls.ctrl.send(Msg::MouseMove { x, y });
                 if cmd == "click" {
                     pause().await;
-                    let _ = sh.ctrl.send(Msg::MouseButton { button: 0, down: true });
+                    let _ = sh.controls.ctrl.send(Msg::MouseButton { button: 0, down: true });
                     pause().await;
-                    let _ = sh.ctrl.send(Msg::MouseButton { button: 0, down: false });
+                    let _ = sh.controls.ctrl.send(Msg::MouseButton { button: 0, down: false });
                 }
                 true
             }
@@ -102,24 +102,24 @@ async fn script_line(sh: &Shared, frames: &FrameQueue, line: &str) {
             let scans: Vec<u16> =
                 f[1..].iter().filter_map(|s| u16::from_str_radix(s.trim_start_matches("0x"), 16).ok()).collect();
             for &scan in &scans {
-                let _ = sh.ctrl.send(Msg::Key { scan, down: true });
+                let _ = sh.controls.ctrl.send(Msg::Key { scan, down: true });
                 pause().await;
             }
             for &scan in scans.iter().rev() {
-                let _ = sh.ctrl.send(Msg::Key { scan, down: false });
+                let _ = sh.controls.ctrl.send(Msg::Key { scan, down: false });
                 pause().await;
             }
             !scans.is_empty()
         }
         Some("shot") if f.len() >= 2 => {
             // The rest of the line, so the path may contain spaces.
-            *sh.shot.lock().unwrap() = Some(PathBuf::from(line["shot".len()..].trim()));
+            *sh.presentation.shot.lock().unwrap() = Some(PathBuf::from(line["shot".len()..].trim()));
             frames.wake();
             true
         }
         Some("sas") => {
-            let _ = sh.ctrl.send(Msg::ReleaseAll);
-            let _ = sh.ctrl.send(Msg::SendSas);
+            let _ = sh.controls.ctrl.send(Msg::ReleaseAll);
+            let _ = sh.controls.ctrl.send(Msg::SendSas);
             true
         }
         Some("monitor") if !window::detached() => {
@@ -136,7 +136,7 @@ async fn script_line(sh: &Shared, frames: &FrameQueue, line: &str) {
             key.is_some()
         }
         Some("probe") => {
-            run_probe(sh).await;
+            run_probe(&sh.controls.ctrl, &sh.metrics).await;
             true
         }
         Some("audio") if !window::detached() && matches!(f.get(1).copied(), Some("on" | "off")) => {

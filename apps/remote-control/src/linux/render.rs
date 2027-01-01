@@ -343,8 +343,12 @@ fn record_present(
     ack: PresentAck,
     last_shown: &mut Option<Instant>,
 ) {
+    #[cfg(feature = "viewer-node")]
+    let metrics = &sh.metrics;
+    #[cfg(not(feature = "viewer-node"))]
+    let metrics = sh;
     crate::trace::mark(ack.frame, "shown", None);
-    let mut rs = sh.render.lock().unwrap();
+    let mut rs = metrics.render.lock().unwrap();
     rs.presented += 1;
     rs.local_ms.push(ack.presented_at.saturating_duration_since(ack.complete_at).as_secs_f64() * 1000.0);
     rs.host_ms.push(ack.host_us as f64 / 1000.0);
@@ -355,9 +359,9 @@ fn record_present(
         rs.max_gap_ms = rs.max_gap_ms.max(ack.presented_at.saturating_duration_since(prev).as_secs_f64() * 1000.0);
     }
     *last_shown = Some(ack.presented_at);
-    *sh.last_picture.lock().unwrap() = *last_shown;
+    *metrics.last_picture.lock().unwrap() = *last_shown;
     drop(rs);
-    note_first_present(true, &sh.first_present, || {
+    note_first_present(true, &metrics.first_present, || {
         crate::window::notify_first_present();
         sh.on_first_frame(frames.first_idr_at());
     });
@@ -365,6 +369,11 @@ fn record_present(
 
 /// Decodes frames from `frames` and hands the newest picture to `window.rs` until quit.
 pub(super) fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, _win: Handle) -> Result<()> {
+    // 平台渲染器同时服务两种构建，进入循环前一次性借用所需状态。
+    #[cfg(feature = "viewer-node")]
+    let (metrics, lifecycle, connection, controls) = (&sh.metrics, &sh.lifecycle, &sh.connection, &sh.controls);
+    #[cfg(not(feature = "viewer-node"))]
+    let (metrics, lifecycle, connection, controls) = (sh, sh, sh, sh);
     let slot = frame_slot();
     let mut dec: Option<(bool, Decoder)> = None;
     let mut dstate = DecodeState::default();
@@ -376,7 +385,7 @@ pub(super) fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, _win: Handle) ->
     let local = crate::window::detached().then(super::local);
     let mut epoch = 0;
 
-    while !sh.quit.load(Ordering::Relaxed) {
+    while !lifecycle.quit.load(Ordering::Relaxed) {
         if !frames.take_wait_into(Duration::from_millis(50), &mut batch) {
             break;
         }
@@ -391,9 +400,9 @@ pub(super) fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, _win: Handle) ->
         if minimized {
             last_shown = None;
         }
-        let reconnecting = sh.reconnecting.load(Ordering::Relaxed);
+        let reconnecting = connection.reconnecting.load(Ordering::Relaxed);
         if let Some(fps) = throttle.update(minimized, reconnecting, Instant::now()) {
-            let _ = sh.ctrl.send(Msg::Throttle { fps });
+            let _ = controls.ctrl.send(Msg::Throttle { fps });
         }
 
         let current = local.as_ref().map_or(0, |s| s.picture_epoch.load(Ordering::Acquire));
@@ -401,7 +410,7 @@ pub(super) fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, _win: Handle) ->
             epoch = current;
             dec = None;
             last_shown = None;
-            *sh.last_picture.lock().unwrap() = None;
+            *metrics.last_picture.lock().unwrap() = None;
             slot.wake_window();
             if epoch & 1 == 0 {
                 last_key_req = None;
@@ -415,7 +424,7 @@ pub(super) fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, _win: Handle) ->
         }
         let mut newest: Option<(Picture, Delivered)> = None;
         for f in batch.drain(..) {
-            if f.header.hevc && (*sh.caps.borrow() & CAN_HEVC == 0) {
+            if f.header.hevc && (*controls.caps.borrow() & CAN_HEVC == 0) {
                 if f.header.key && f.epoch > 0 {
                     last_key_req = Some(Instant::now());
                     send_rx_event(sh, rc_viewer::video_rx::RxEvent::RestartEpoch(Some(f.epoch)));
@@ -433,7 +442,7 @@ pub(super) fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, _win: Handle) ->
                     Ok((d, pic)) => {
                         if !dstate.prefer_software && !d.is_hardware() {
                             dstate.prefer_software = true;
-                            require_h264(&sh.caps);
+                            require_h264(&controls.caps);
                             log!("decoder fallback: hardware decode unavailable, switching to software H.264");
                         }
                         dec = Some((f.header.hevc, d));
@@ -448,7 +457,7 @@ pub(super) fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, _win: Handle) ->
                 Ok(Some(pic)) => {
                     dstate.note_decode_ok();
                     crate::trace::mark(f.frame, "decoded", None);
-                    let mut rs = sh.render.lock().unwrap();
+                    let mut rs = metrics.render.lock().unwrap();
                     rs.decoded += 1;
                     rs.decode_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
                     newest = Some((pic, f));
@@ -456,10 +465,10 @@ pub(super) fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, _win: Handle) ->
                 Ok(None) => {}
                 Err(e) => {
                     log!("decode: {e:#}");
-                    sh.render.lock().unwrap().errors += 1;
+                    metrics.render.lock().unwrap().errors += 1;
                     dec = None;
                     if was_hw || !dstate.prefer_software {
-                        dstate.note_hw_err(&sh.caps);
+                        dstate.note_hw_err(&controls.caps);
                     }
                     if f.header.key && f.epoch > 0 {
                         last_key_req = Some(Instant::now());

@@ -160,58 +160,114 @@ pub(super) fn format_dial_funnel(f: &net::DialFunnel, retried: bool) -> String {
     s
 }
 
+/// 每个窗口只分配一个 Arc<Shared>。各组按职责借用，跨重连保留。
 pub(super) struct Shared {
-    pub(super) node_request: NodeRequest,
-    pub(super) trace: ViewerTrace,
-    pub(super) desktop_resolution: Option<(u16, u16)>,
-    pub(super) ctrl: CtrlTx,
-    pub(super) caps: watch::Sender<u8>,
-    pub(super) active_conn: Mutex<Connection>,
-    /// Its endpoint (another one after a 线路 change).
-    pub(super) active_ep: Mutex<Endpoint>,
-    pub(super) reconnecting: AtomicBool,
-    pub(super) quit: AtomicBool,
-    pub(super) user_exit: AtomicBool,
-    pub(super) render: Mutex<RenderSecond>,
-    pub(super) host: Mutex<Option<HostStats>>,
-    pub(super) input_rtt: Mutex<Vec<f64>>,
-    pub(super) probe: Mutex<Vec<(u16, u16)>>,
-    pub(super) first_present: Once,
-    pub(super) startup: StartupTiming,
-    pub(super) last_picture: Mutex<Option<Instant>>,
-    /// The last control message from the host (it answers a ping every 200 ms).
-    pub(super) last_heard: Mutex<Instant>,
-    /// Closed here because the host went silent, see `HOST_SILENT`.
-    pub(super) silent: AtomicBool,
-    /// `shot` from `--script`: where to save the next shown picture.
-    pub(super) shot: Mutex<Option<PathBuf>>,
-    /// The host asks its user first (`Msg::Waiting`).
-    pub(super) waiting: AtomicBool,
-    /// The host paused the picture: only a public relay between us.
-    pub(super) paused: PauseStatus,
-    /// Why the host sends no picture now (`proto::HINT_*`).
-    pub(super) hint: std::sync::atomic::AtomicU8,
-    /// When the host said Ctrl+Alt+Del did not go through.
-    pub(super) no_sas: Mutex<Option<Instant>>,
-    /// Viewer-side physical gamepad poller (active when not view-only).
-    pub(super) gamepad: Mutex<Option<Arc<crate::gamepad::GamepadViewer>>>,
-    /// Set once the host sends `Msg::GamepadDriverStatus` (proving it understands gamepad tags 90..93).
-    pub(super) gamepad_ready: Arc<AtomicBool>,
-    /// Active `video_rx::run` event channel for `RestartEpoch`.
-    pub(super) rx_events: Mutex<Option<mpsc::UnboundedSender<rc_viewer::video_rx::RxEvent>>>,
+    pub context: SessionContext,
+    pub metrics: SessionMetrics,
+    pub presentation: PresentationState,
+    pub controls: ControlState,
+    pub lifecycle: SessionLifecycle,
+    pub connection: ConnectionStatus,
+}
+
+pub(super) struct SessionMetrics {
+    pub render: Mutex<RenderSecond>,
+    pub host: Mutex<Option<HostStats>>,
+    pub input_rtt: Mutex<Vec<f64>>,
+    pub probe: Mutex<Vec<(u16, u16)>>,
+    pub first_present: Once,
+    pub startup: StartupTiming,
+    pub last_picture: Mutex<Option<Instant>>,
+}
+
+impl SessionMetrics {
+    pub(super) fn new(initial: InitialDial) -> Self {
+        Self {
+            render: Mutex::default(),
+            host: Mutex::default(),
+            input_rtt: Mutex::default(),
+            probe: Mutex::default(),
+            first_present: Once::new(),
+            startup: StartupTiming::new(initial),
+            last_picture: Mutex::default(),
+        }
+    }
+}
+
+/// 主机批准、暂停、画面提示及脚本截图均属于当前窗口。
+#[derive(Default)]
+pub(super) struct PresentationState {
+    pub shot: Mutex<Option<PathBuf>>,
+    pub waiting: AtomicBool,
+    pub paused: PauseStatus,
+    pub hint: AtomicU8,
+    pub no_sas: Mutex<Option<Instant>>,
+}
+
+/// 会话级输入和能力协商通道。切换连接时只替换视频接收事件的发送端。
+pub(super) struct ControlState {
+    pub ctrl: CtrlTx,
+    pub caps: watch::Sender<u8>,
+    pub gamepad: Mutex<Option<crate::gamepad::GamepadViewer>>,
+    pub gamepad_ready: Arc<AtomicBool>,
+    pub rx_events: Mutex<Option<mpsc::UnboundedSender<rc_viewer::video_rx::RxEvent>>>,
+}
+
+impl ControlState {
+    pub(super) fn new(ctrl: CtrlTx, caps: watch::Sender<u8>) -> Self {
+        Self { ctrl, caps, gamepad: Mutex::default(), gamepad_ready: Arc::default(), rx_events: Mutex::default() }
+    }
+}
+
+/// 线路由连接管理器独占。统计与首帧只读取已确认的连接快照。
+pub(super) struct ConnectionStatus {
+    current: watch::Receiver<Connection>,
+    pub reconnecting: AtomicBool,
+    last_heard: Mutex<Instant>,
+    pub silent: AtomicBool,
+}
+
+impl ConnectionStatus {
+    pub(super) fn new(current: watch::Receiver<Connection>) -> Self {
+        Self {
+            current,
+            reconnecting: AtomicBool::new(false),
+            last_heard: Mutex::new(Instant::now()),
+            silent: AtomicBool::new(false),
+        }
+    }
+    pub(super) fn current(&self) -> Connection {
+        self.current.borrow().clone()
+    }
+
+    pub(super) fn note_activity(&self) {
+        *self.last_heard.lock().unwrap() = Instant::now();
+    }
+
+    pub(super) fn quiet_for(&self) -> Duration {
+        self.last_heard.lock().unwrap().elapsed()
+    }
+
+    pub(super) fn resume(&self) {
+        self.note_activity();
+        self.silent.store(false, Ordering::SeqCst);
+        self.reconnecting.store(false, Ordering::SeqCst);
+    }
 }
 
 impl Shared {
-    pub(super) fn leaving_voluntarily(&self, state: &WindowState) -> bool {
-        state.closed.load(Ordering::Acquire) && (!self.quit.load(Ordering::Acquire) || self.user_exit.load(Ordering::Acquire))
-    }
-
     pub(super) fn on_first_frame(&self, idr: Option<Instant>) {
         // 由各平台确认画面首次呈现后调用。先记录时间，再取锁读取当前连接，减少计时偏差。
         let shown_at = Instant::now();
-        let conn = self.active_conn.lock().unwrap().clone();
+        let conn = self.connection.current();
+        self.metrics.record_first_frame(&self.context.trace, &conn, shown_at, idr);
+    }
+}
+
+impl SessionMetrics {
+    fn record_first_frame(&self, trace: &ViewerTrace, conn: &Connection, shown_at: Instant, idr: Option<Instant>) {
         // 建连时可能经中转，首帧时可能已迁移到直连。比较两个快照时不要直接推断发生了重拨。
-        let (frame_path, _, frame_rtt_ms) = net::selected_path(&conn);
+        let (frame_path, _, frame_rtt_ms) = net::selected_path(conn);
         let conn_to_frame_ms = shown_at.duration_since(self.startup.initial.connected_at).as_millis() as u64;
         let viewer_total_ms = shown_at.duration_since(self.startup.initial.t_start).as_millis() as u64;
         let metrics = FirstFrameMetrics {
@@ -250,9 +306,9 @@ impl Shared {
         let info_to_idr = stamp(info, idr);
         let idr_to_present = stamp(idr, Some(shown_at));
         // 使用实际首次呈现时刻。解码器收到数据并不代表用户已经看到画面。
-        self.trace.record(|| tracing::info!(target: "render", total_elapsed_ms = metrics.viewer_total_ms,
+        trace.record(|| tracing::info!(target: "render", total_elapsed_ms = metrics.viewer_total_ms,
             path = path_kind_code(frame_path), rtt_ms = %format_rtt_wire(frame_path, frame_rtt_ms), "First frame displayed"));
-        self.trace.record(|| tracing::debug!(target: "render", click_to_dial_ms = click_to_dial, dial_ms = metrics.dial_ms,
+        trace.record(|| tracing::debug!(target: "render", click_to_dial_ms = click_to_dial, dial_ms = metrics.dial_ms,
             quic_to_hello_ms = %quic_to_hello, capability_wait_ms = capability_wait, hello_to_info_ms = %hello_to_info,
             info_to_idr_ms = %info_to_idr, idr_to_present_ms = %idr_to_present, "First frame timing breakdown"));
         log!("first picture shown");

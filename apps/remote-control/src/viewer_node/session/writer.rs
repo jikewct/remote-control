@@ -11,7 +11,8 @@ pub(super) fn start_session_controls(rt: &tokio::runtime::Runtime, input: Viewer
     let config_wake = playback.clone();
     // 画质和音频配置通过 plain_tx 发送普通消息，再由转发任务汇入窗口输入共用的控制队列。
     let (plain_tx, mut plain_rx) = mpsc::unbounded_channel::<Msg>();
-    rt.spawn(crate::session_log::task(async move {
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn_on(crate::session_log::task(async move {
         while let Some(m) = plain_rx.recv().await {
             // macOS 音频配置变化时唤醒播放器，使静音期间的变更也能生效。
             #[cfg(target_os = "macos")]
@@ -22,12 +23,13 @@ pub(super) fn start_session_controls(rt: &tokio::runtime::Runtime, input: Viewer
                 break;
             }
         }
-    }));
+    }), rt.handle());
     // writer_tx 只负责切换写入目标。Some 交付新控制流、锁定键能力和该连接专用的消息队列，
     // None 解除绑定，发送端全部释放才结束写任务。断线期间共享队列仍可接收设置变更。
     let (writer_tx, writer_rx) = mpsc::unbounded_channel();
-    rt.spawn(crate::session_log::task(run_control_writer(writer_rx, ctrl_rx, input_epoch, trace)));
+    tasks.spawn_on(crate::session_log::task(run_control_writer(writer_rx, ctrl_rx, input_epoch, trace)), rt.handle());
     Ok(SessionControls {
+        tasks,
         control: ctrl_tx,
         plain_tx,
         writer_tx,

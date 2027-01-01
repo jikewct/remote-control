@@ -190,7 +190,7 @@ fn decode_batch(
     for f in batch.drain(..) {
         let size = (f.header.width as u32, f.header.height as u32);
         // Datagrams from the previous codec may arrive after SetCodec.
-        if f.header.hevc && (*sh.caps.borrow() & CAN_HEVC == 0 || (f.header.yuv444 && state.reject_444)) {
+        if f.header.hevc && (*sh.controls.caps.borrow() & CAN_HEVC == 0 || (f.header.yuv444 && state.reject_444)) {
             if f.header.key {
                 send_rx_event(sh, rc_viewer::video_rx::RxEvent::RestartEpoch(Some(f.epoch)));
             }
@@ -228,7 +228,7 @@ fn decode_batch(
                             size.1
                         );
                         let is_444 = f.header.hevc && f.header.yuv444;
-                        state.downgrade(&sh.caps, is_444);
+                        state.downgrade(&sh.controls.caps, is_444);
                         if f.header.hevc {
                             // 4:4:4 downgrade sets `discard_picture = true`, which requests a single
                             // keyframe after clearing the cached picture; only 4:2:0 restarts here.
@@ -254,7 +254,7 @@ fn decode_batch(
                 Err(e) => {
                     state.init_fails += 1;
                     log!("decoder init ({}x{} {codec:?}, attempt {}/{}): {e:#}", size.0, size.1, state.init_fails, MAX_DECODER_INIT_FAILS);
-                    sh.render.lock().unwrap().errors += 1;
+                    sh.metrics.render.lock().unwrap().errors += 1;
                     if gpu.device_removed_reason().is_some() {
                         state.needs_rebuild = true;
                         break;
@@ -279,7 +279,7 @@ fn decode_batch(
             Ok(Some(pic)) => {
                 state.note_decode_ok();
                 crate::trace::mark(f.frame, "decoded", None);
-                let mut rs = sh.render.lock().unwrap();
+                let mut rs = sh.metrics.render.lock().unwrap();
                 rs.decoded += 1;
                 rs.decode_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
                 newest = Some(DecodedFrame { pic, size, complete_at: f.complete_at, host_us: f.header.host_us, frame: f.frame });
@@ -287,7 +287,7 @@ fn decode_batch(
             Ok(None) => {}
             Err(e) => {
                 log!("decode: {e:#}");
-                sh.render.lock().unwrap().errors += 1;
+                sh.metrics.render.lock().unwrap().errors += 1;
                 *dec = None;
                 if let Some(p) = pres.as_mut() {
                     p.clear_cache();
@@ -297,10 +297,10 @@ fn decode_batch(
                     break;
                 }
                 if e.is::<crate::decode::AyuvUnavailable>() {
-                    state.downgrade(&sh.caps, true);
+                    state.downgrade(&sh.controls.caps, true);
                     break;
                 }
-                if state.note_decode_err(&sh.caps, f.header.hevc && f.header.yuv444) && state.discard_picture {
+                if state.note_decode_err(&sh.controls.caps, f.header.hevc && f.header.yuv444) && state.discard_picture {
                     break;
                 }
                 if f.header.key && f.epoch > 0 {
@@ -390,13 +390,13 @@ impl PreparedRenderer {
 }
 
 fn render_ready(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND, selected: SelectedGpu, presenter: Presenter, mut excluded: Vec<LUID>) -> Result<()> {
-    tighten_caps(&sh.caps, selected.caps);
+    tighten_caps(&sh.controls.caps, selected.caps);
     let mut gpu = selected.gpu;
     let mut pres = Some(presenter);
     log!("decoding on {}", gpu.name);
-    let mut dstate = DecodeState { reject_444: *sh.caps.borrow() & CAN_HEVC444 == 0, ..Default::default() };
+    let mut dstate = DecodeState { reject_444: *sh.controls.caps.borrow() & CAN_HEVC444 == 0, ..Default::default() };
     if gpu.is_warp {
-        require_h264(&sh.caps);
+        require_h264(&sh.controls.caps);
         dstate.prefer_software = true;
         dstate.use_warp = true;
     }
@@ -417,12 +417,12 @@ fn render_ready(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND, selected: Sele
     let mut blank_pending = false;
     let mut batch = Vec::new();
     let mut more = Vec::new();
-    while !sh.quit.load(Ordering::Relaxed) {
+    while !sh.lifecycle.is_stopping() {
         if std::mem::take(&mut dstate.discard_picture) {
             dec = None;
             last = None;
             pending_present = false;
-            *sh.last_picture.lock().unwrap() = None;
+            *sh.metrics.last_picture.lock().unwrap() = None;
             pres.as_mut().expect("present above").clear_cache();
             last_key_req = None;
             maybe_request_key(sh, &mut last_key_req, Instant::now());
@@ -434,7 +434,7 @@ fn render_ready(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND, selected: Sele
             last = None;
             pending_present = false;
             last_shown = None;
-            *sh.last_picture.lock().unwrap() = None;
+            *sh.metrics.last_picture.lock().unwrap() = None;
             if let Some(p) = pres.as_mut() {
                 p.clear_cache();
             }
@@ -459,15 +459,15 @@ fn render_ready(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND, selected: Sele
             }
             // DXGI allows only one flip-model swap chain per HWND.
             drop(pres.take());
-            let ceiling = normalize_hevc_caps(*sh.caps.borrow());
+            let ceiling = normalize_hevc_caps(*sh.controls.caps.borrow());
             let (next, presenter) = build_renderer(hwnd, dstate.use_warp, None, ceiling, &mut excluded)?;
-            tighten_caps(&sh.caps, next.caps);
+            tighten_caps(&sh.controls.caps, next.caps);
             dstate.reject_444 |= next.caps & CAN_HEVC444 == 0;
             gpu = next.gpu;
             pres = Some(presenter);
             dstate.use_warp = gpu.is_warp;
             dstate.prefer_software |= gpu.is_warp;
-            if dstate.prefer_software { require_h264(&sh.caps); }
+            if dstate.prefer_software { require_h264(&sh.controls.caps); }
             maybe_request_key(sh, &mut last_key_req, Instant::now());
             continue;
         }
@@ -487,7 +487,7 @@ fn render_ready(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND, selected: Sele
             log!("fatal: decoder failed {MAX_DECODER_INIT_FAILS} times even on WARP; closing session");
             closed_status(why.to_owned());
             crate::toolbar::closed(why);
-            sh.quit.store(true, Ordering::Relaxed);
+            sh.lifecycle.request_stop();
             std::thread::sleep(CLOSED_NOTICE);
             window::close();
             break;
@@ -496,20 +496,20 @@ fn render_ready(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND, selected: Sele
             match pres.as_mut().expect("present above").blank(&gpu) {
                 Ok(shown) => blank_pending = !shown,
                 Err(e) => {
-                    dstate.present_failed(&gpu, e, &sh.caps)?;
+                    dstate.present_failed(&gpu, e, &sh.controls.caps)?;
                     continue;
                 }
             }
         }
         if let Some((p, s)) = &last
-            && let Some(path) = sh.shot.lock().unwrap().take()
+            && let Some(path) = sh.presentation.shot.lock().unwrap().take()
         {
             let _ = with_current_picture(detached, epoch, || {
                 let r = crate::snapshot::save_bmp(&gpu, p, *s, &path);
                 log!("shot {}: {r:?}", path.display());
             });
         }
-        let reconnecting = sh.reconnecting.load(Ordering::Relaxed);
+        let reconnecting = sh.connection.reconnecting.load(Ordering::Relaxed);
         let minimized = is_minimized(hwnd);
         let restored = was_minimized && !minimized && last.is_some();
         if restored {
@@ -522,15 +522,15 @@ fn render_ready(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND, selected: Sele
             let since = *minimized_since.get_or_insert_with(Instant::now);
             if !throttled && since.elapsed() >= MINIMIZE_THROTTLE_AFTER {
                 throttled = true;
-                let _ = sh.ctrl.send(Msg::Throttle { fps: MINIMIZE_THROTTLE_FPS });
+                let _ = sh.controls.ctrl.send(Msg::Throttle { fps: MINIMIZE_THROTTLE_FPS });
             } else if throttled && was_reconnecting && !reconnecting {
-                let _ = sh.ctrl.send(Msg::Throttle { fps: MINIMIZE_THROTTLE_FPS });
+                let _ = sh.controls.ctrl.send(Msg::Throttle { fps: MINIMIZE_THROTTLE_FPS });
             }
         } else {
             minimized_since = None;
             if throttled {
                 throttled = false;
-                let _ = sh.ctrl.send(Msg::Throttle { fps: 0 });
+                let _ = sh.controls.ctrl.send(Msg::Throttle { fps: 0 });
             }
         }
         was_reconnecting = reconnecting;
@@ -615,7 +615,7 @@ fn render_ready(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND, selected: Sele
                     shown = true;
                     pending_present = false;
                     crate::trace::mark(f.frame, "shown", None);
-                    let mut rs = sh.render.lock().unwrap();
+                    let mut rs = sh.metrics.render.lock().unwrap();
                     rs.presented += 1;
                     rs.local_ms.push(f.complete_at.elapsed().as_secs_f64() * 1000.0);
                     rs.host_ms.push(f.host_us as f64 / 1000.0);
@@ -623,15 +623,15 @@ fn render_ready(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND, selected: Sele
                         rs.max_gap_ms = rs.max_gap_ms.max(t.elapsed().as_secs_f64() * 1000.0);
                     }
                     last_shown = Some(Instant::now());
-                    *sh.last_picture.lock().unwrap() = last_shown;
+                    *sh.metrics.last_picture.lock().unwrap() = last_shown;
                 }
                 Ok(Show::Skipped) => {
                     pending_present = true;
                 }
                 Ok(Show::Closed) => break,
                 Err(e) => {
-                    sh.render.lock().unwrap().errors += 1;
-                    dstate.present_failed(&gpu, e, &sh.caps)?;
+                    sh.metrics.render.lock().unwrap().errors += 1;
+                    dstate.present_failed(&gpu, e, &sh.controls.caps)?;
                     continue;
                 }
             }
@@ -649,7 +649,7 @@ fn render_ready(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND, selected: Sele
                     blank_pending = false;
                     shown = true;
                     if pending_present {
-                        sh.render.lock().unwrap().presented += 1;
+                        sh.metrics.render.lock().unwrap().presented += 1;
                     }
                     pending_present = false;
                 }
@@ -658,11 +658,11 @@ fn render_ready(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND, selected: Sele
                 }
                 Ok(Show::Closed) => break,
                 Err(e) => {
-                    dstate.present_failed(&gpu, e, &sh.caps)?;
+                    dstate.present_failed(&gpu, e, &sh.controls.caps)?;
                 }
             }
         }
-        note_first_present(shown, &sh.first_present, || {
+        note_first_present(shown, &sh.metrics.first_present, || {
             window::mark_frame_shown();
             sh.on_first_frame(frames.first_idr_at());
         });

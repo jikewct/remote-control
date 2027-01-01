@@ -216,39 +216,42 @@ impl ViewerTrace {
             }
         });
     }
+}
 
-    // 外层同步入口持有 WorkerGuard，正常退出、提前返回和失败都会在此排空队列。
-    // 日志无法创建时保持原有连接行为，只向 stderr 发出一次提示。
-    pub(crate) fn run(
-        key: &Path,
-        name: &str,
-        code: Option<&str>,
-        id: EndpointId,
-        source: &str,
-        requested: Option<LevelFilter>,
-        run: impl FnOnce(Self) -> Result<()>,
-    ) -> Result<()> {
-        // 用单调时钟统计整个入口耗时；文件名和各行时间则使用可读的本地时间。
+/// 同步入口独占日志队列。结束汇总写入后再排空队列，错误返回也恢复诊断输出。
+pub(super) struct ViewerLog {
+    pub(super) trace: ViewerTrace,
+    started: Instant,
+    previous_stderr: bool,
+    worker: Option<WorkerGuard>,
+}
+
+impl ViewerLog {
+    pub(super) fn start(options: &ViewerOptions) -> Self {
         let started = Instant::now();
-        // 按本机身份所在目录定位日志，使用自定义密钥时不要只查默认数据目录。
-        let dir = key.with_file_name("logs").join("viewer");
-        let level = log_level(requested, std::env::var("RC_VIEWER_LOG").ok().as_deref());
-        // OFF 连目录、文件和工作线程都不创建。
+        let previous_stderr = crate::stats::LOG_STDERR.swap(true, Ordering::Relaxed);
+        let level = log_level(options.viewer_log, std::env::var("RC_VIEWER_LOG").ok().as_deref());
+        let mut log = Self { trace: ViewerTrace::default(), started, previous_stderr, worker: None };
         if level == LevelFilter::OFF {
-            return run(Self::default());
+            return log;
         }
-        let (trace, _guard) = match Self::open(&dir, name, code, id, source, level) {
-            Ok(output) => output,
-            Err(e) => {
-                eprintln!("viewer session log unavailable: {}", e.kind());
-                // 传入禁用日志的空句柄，仍执行原连接闭包并原样返回其结果。
-                return run(Self::default());
+        let dir = options.key.with_file_name("logs").join("viewer");
+        let source = if options.popout_pipe { "popout" } else { "runtime" };
+        match ViewerTrace::open(&dir, options.name.as_deref().unwrap_or_default(), options.device_code.as_deref(),
+            options.endpoint_id, source, level) {
+            Ok((trace, worker)) => {
+                log.trace = trace;
+                log.worker = Some(worker);
+                log.trace.record(|| tracing::info!(target: "session", "Connecting"));
             }
-        };
-        trace.record(|| tracing::info!(target: "session", "Connecting"));
-        // 闭包覆盖整个查看器会话。外层保留同一日志句柄和写入守卫，供返回后记录汇总。
-        let result = run(trace.clone());
-        let duration_ms = started.elapsed().as_millis();
+            Err(e) => eprintln!("viewer session log unavailable: {}", e.kind()),
+        }
+        log
+    }
+
+    pub(super) fn finish(self, result: &Result<()>) {
+        let trace = &self.trace;
+        let duration_ms = self.started.elapsed().as_millis();
         let reconnect_count = trace.0.as_ref().map_or(0, |s| s.reconnects.load(Ordering::Relaxed));
         trace.record(|| {
             // 这里判断的是入口返回值。运行期拒绝若已由窗口处理，仍需向前查找具体断开事件。
@@ -258,6 +261,12 @@ impl ViewerTrace {
                 tracing::info!(target: "session", duration_ms, reconnect_count, "Session ended");
             }
         });
-        result
+    }
+}
+
+impl Drop for ViewerLog {
+    fn drop(&mut self) {
+        drop(self.worker.take());
+        crate::stats::LOG_STDERR.store(self.previous_stderr, Ordering::Relaxed);
     }
 }

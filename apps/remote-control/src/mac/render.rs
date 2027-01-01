@@ -119,6 +119,11 @@ const MAX_HW_DECODE_FAILS: u32 = 5;
 
 /// Decodes every frame and shows each picture asynchronously, until the session ends.
 pub fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, win: Handle) -> Result<()> {
+    // 平台渲染器同时服务两种构建，进入循环前一次性借用所需状态。
+    #[cfg(feature = "viewer-node")]
+    let (metrics, lifecycle, connection, controls, presentation) = (&sh.metrics, &sh.lifecycle, &sh.connection, &sh.controls, &sh.presentation);
+    #[cfg(not(feature = "viewer-node"))]
+    let (metrics, lifecycle, connection, controls, presentation) = (sh, sh, sh, sh, sh);
     let mut dec = crate::macdecode::Decoder::default();
     let mut last_key_req: Option<Instant> = None;
     let mut last_shown: Option<Instant> = None;
@@ -134,13 +139,13 @@ pub fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, win: Handle) -> Result<
     let detached = crate::window::detached();
     let current_epoch = || if detached { super::local().picture_epoch.load(Ordering::Acquire) } else { 0 };
     let mut epoch = 0;
-    while !sh.quit.load(Ordering::Acquire) {
+    while !lifecycle.quit.load(Ordering::Acquire) {
         let now_epoch = current_epoch();
         if epoch != now_epoch {
             epoch = now_epoch;
             dec = crate::macdecode::Decoder::default();
             last_shown = None;
-            *sh.last_picture.lock().unwrap() = None;
+            *metrics.last_picture.lock().unwrap() = None;
             win.clear();
             if epoch & 1 == 0 {
                 last_key_req = None;
@@ -148,7 +153,7 @@ pub fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, win: Handle) -> Result<
             }
         }
         let minimized = crate::macviewer::is_minimized();
-        let reconnecting = sh.reconnecting.load(Ordering::Relaxed);
+        let reconnecting = connection.reconnecting.load(Ordering::Relaxed);
         if minimized {
             last_shown = None;
             let since = *minimized_since.get_or_insert_with(Instant::now);
@@ -164,7 +169,7 @@ pub fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, win: Handle) -> Result<
             sent_throttle = 0;
         } else if desired != sent_throttle {
             sent_throttle = desired;
-            let _ = sh.ctrl.send(Msg::Throttle { fps: desired });
+            let _ = controls.ctrl.send(Msg::Throttle { fps: desired });
         }
         let wait = if minimized || reconnecting {
             base_wait.min(Duration::from_millis(200))
@@ -173,13 +178,13 @@ pub fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, win: Handle) -> Result<
         };
         // Frame arrival and queue close both notify, including a close before join.
         if !frames.take_wait_into(wait, &mut batch) { break; }
-        if sh.quit.load(Ordering::Acquire) { break; }
+        if lifecycle.quit.load(Ordering::Acquire) { break; }
         if epoch & 1 != 0 || current_epoch() != epoch { continue; }
         let batch_len = batch.len();
         autoreleasepool(|_| {
             let mut newest: Option<(Picture, Delivered, (u32, u32))> = None;
             for f in batch.drain(..) {
-                if f.header.hevc && (*sh.caps.borrow() & CAN_HEVC == 0 || (f.header.yuv444 && reject_444)) {
+                if f.header.hevc && (*controls.caps.borrow() & CAN_HEVC == 0 || (f.header.yuv444 && reject_444)) {
                     if f.header.key {
                         super::send_rx_event(sh, rc_viewer::video_rx::RxEvent::RestartEpoch(Some(f.epoch)));
                     }
@@ -194,7 +199,7 @@ pub fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, win: Handle) -> Result<
                         decode_throttle.note_decode((size, f.header.hevc, f.header.yuv444), decode_ms);
                         crate::trace::mark(f.frame, "decoded", None);
                         {
-                            let mut rs = sh.render.lock().unwrap();
+                            let mut rs = metrics.render.lock().unwrap();
                             rs.decoded += 1;
                             rs.decode_ms.push(decode_ms);
                         }
@@ -210,21 +215,21 @@ pub fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, win: Handle) -> Result<
                     }
                     Err(e) => {
                         log!("decode: {e:#}");
-                        sh.render.lock().unwrap().errors += 1;
+                        metrics.render.lock().unwrap().errors += 1;
                         dec = crate::macdecode::Decoder::default();
                         decode_fails += 1;
                         if decode_fails >= MAX_HW_DECODE_FAILS {
                             decode_fails = 0;
                             if f.header.hevc && f.header.yuv444 && !reject_444 {
                                 reject_444 = true;
-                                sh.caps.send_if_modified(|bits| {
+                                controls.caps.send_if_modified(|bits| {
                                     let next = *bits & !CAN_HEVC444;
                                     if next == *bits { false } else { *bits = next; true }
                                 });
                                 log!("decoder fallback: requesting HEVC 4:2:0");
                             } else if !h264_only {
                                 h264_only = true;
-                                super::require_h264(&sh.caps);
+                                super::require_h264(&controls.caps);
                                 log!("decoder fallback: switching to H.264");
                             }
                         }
@@ -244,7 +249,7 @@ pub fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, win: Handle) -> Result<
                 crate::window::set_stream(size);
                 if !crate::macviewer::is_minimized() {
                     crate::trace::mark(f.frame, "shown", None);
-                    let mut rs = sh.render.lock().unwrap();
+                    let mut rs = metrics.render.lock().unwrap();
                     if !displaced {
                         rs.presented += 1;
                     }
@@ -257,15 +262,15 @@ pub fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, win: Handle) -> Result<
                         rs.max_gap_ms = rs.max_gap_ms.max(t.elapsed().as_secs_f64() * 1000.0);
                     }
                     last_shown = Some(Instant::now());
-                    *sh.last_picture.lock().unwrap() = last_shown;
+                    *metrics.last_picture.lock().unwrap() = last_shown;
                     drop(rs);
-                    super::note_first_present(true, &sh.first_present, || {
+                    super::note_first_present(true, &metrics.first_present, || {
                         sh.on_first_frame(frames.first_idr_at());
                     });
                 }
             }
             let _ = super::with_current_picture(detached, epoch, || {
-                if let Some((path, pic)) = take_ready_shot(&sh.shot, || win.shown_picture(epoch)) {
+                if let Some((path, pic)) = take_ready_shot(&presentation.shot, || win.shown_picture(epoch)) {
                     let r = save_bmp(&pic, &path);
                     log!("shot {}: {r:?}", path.display());
                 }
