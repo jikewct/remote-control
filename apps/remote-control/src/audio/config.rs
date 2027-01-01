@@ -157,7 +157,7 @@ fn parse_line(line: &str) -> Option<(&str, AudioCfg, u8)> {
 }
 
 fn path() -> PathBuf {
-    #[cfg(feature = "embedded")]
+    #[cfg(all(feature = "embedded", not(feature = "viewer-node")))]
     if let Some(key) = crate::embedded::viewer_key() { return key.with_file_name("audio.txt"); }
     crate::net::default_key_path().with_file_name("audio.txt")
 }
@@ -189,7 +189,11 @@ fn store(path: &std::path::Path, device: &str, choice: &AudioCfg, volume: u8) ->
 }
 
 pub fn start(device: &str) -> AudioCfg {
-    let session = AudioSession::new(device);
+    start_at(path(), device)
+}
+
+pub(crate) fn start_at(prefs: PathBuf, device: &str) -> AudioCfg {
+    let session = AudioSession::at(prefs, device);
     let choice = session.choice();
     *PRIMARY.write().unwrap() = session;
     choice

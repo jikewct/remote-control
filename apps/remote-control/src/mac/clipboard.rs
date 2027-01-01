@@ -220,6 +220,13 @@ static PASTEBOARD_LOCK: Mutex<()> = Mutex::new(());
 fn with_general_pasteboard<R>(f: impl FnOnce(&NSPasteboard) -> R) -> R {
     let _guard = PASTEBOARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     objc2::rc::autoreleasepool(|_| {
+        // 可见窗口回归使用独立命名的粘贴板，避免读写用户剪贴板。
+        #[cfg(all(debug_assertions, feature = "viewer-node"))]
+        if let Ok(name) = std::env::var("AIDESK_TEST_VIEWER_PASTEBOARD")
+            && name.starts_with("aidesk-test-")
+        {
+            return f(&NSPasteboard::pasteboardWithName(&NSString::from_str(&name)));
+        }
         let pb = NSPasteboard::generalPasteboard();
         f(&pb)
     })

@@ -229,12 +229,12 @@ impl Choice {
 }
 
 fn path() -> PathBuf {
-    #[cfg(feature = "embedded")]
+    #[cfg(all(feature = "embedded", not(feature = "viewer-node")))]
     if let Some(key) = crate::embedded::viewer_key() { return key.with_file_name("quality.txt"); }
     crate::net::default_key_path().with_file_name("quality.txt")
 }
 
-fn load(path: &std::path::Path, device: &str) -> Option<Choice> {
+pub(crate) fn load(path: &std::path::Path, device: &str) -> Option<Choice> {
     let text = std::fs::read_to_string(path).ok()?;
     text.lines().filter_map(Choice::parse).find(|(d, _)| *d == device).map(|(_, c)| c)
 }
@@ -291,7 +291,11 @@ pub fn saved(device: &str) -> Choice {
 /// line's frame rate and bitrate (not saved). Before the window exists the
 /// screen is the one under the pointer.
 pub fn start(device: &str, fps: Option<u8>, mbps: Option<f64>, default_swap: bool) {
-    let session = QualitySession::at_with_default(path(), device, fps, mbps, default_swap);
+    start_at(path(), device, fps, mbps, default_swap);
+}
+
+pub(crate) fn start_at(prefs: PathBuf, device: &str, fps: Option<u8>, mbps: Option<f64>, default_swap: bool) {
+    let session = QualitySession::at_with_default(prefs, device, fps, mbps, default_swap);
     *PRIMARY.write().unwrap() = session;
 }
 

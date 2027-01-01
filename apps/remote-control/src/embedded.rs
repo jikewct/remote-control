@@ -4,15 +4,17 @@ use anyhow::{Result, bail};
 use std::{
     cell::RefCell,
     path::{Path, PathBuf},
-    sync::Arc,
 };
+
+#[cfg(feature = "desktop")]
+use std::sync::Arc;
 
 pub use crate::term::protocol::matches_exclude;
 pub use crate::term::{CpCliOpts, ExecCliOpts, ExecResult, GuiReq, ShellKind};
 pub use iroh::{EndpointId, RelayUrl};
 pub use crate::{RelayEvent, RelayOptions};
 
-pub type NodeRequest = Arc<dyn Fn(&str) -> Result<String> + Send + Sync>;
+pub use crate::NodeRequest;
 
 #[cfg(all(windows, feature = "desktop"))]
 pub use crate::desktop_broker::service::execute as execute_windows_service_command;
@@ -23,31 +25,33 @@ pub use crate::audio::agent::serve as audio_agent;
 pub use crate::privacy::run_cover as privacy_cover;
 #[cfg(all(feature = "desktop", target_os = "macos"))]
 pub use crate::macsys::host_permissions as mac_host_permissions;
-#[cfg(feature = "desktop")]
+#[cfg(all(feature = "desktop", not(feature = "viewer-node")))]
 pub use crate::view::EmbeddedView;
+#[cfg(feature = "viewer-node")]
+pub use crate::viewer_node::{Viewer, ViewerDesktop, ViewerOptions};
 
-#[cfg(feature = "desktop")]
+#[cfg(all(feature = "desktop", not(feature = "viewer-node")))]
 struct ViewerContext {
     key: PathBuf,
     request: NodeRequest,
 }
 
-#[cfg(feature = "desktop")]
+#[cfg(all(feature = "desktop", not(feature = "viewer-node")))]
 static VIEWER: std::sync::OnceLock<ViewerContext> = std::sync::OnceLock::new();
 
-#[cfg(feature = "desktop")]
+#[cfg(all(feature = "desktop", not(feature = "viewer-node")))]
 pub(crate) fn set_viewer(key: PathBuf, request: NodeRequest) -> Result<()> {
     VIEWER
         .set(ViewerContext { key, request })
         .map_err(|_| anyhow::anyhow!("an embedded viewer is already running"))
 }
 
-#[cfg(feature = "desktop")]
+#[cfg(all(feature = "desktop", not(feature = "viewer-node")))]
 pub(crate) fn viewer_key() -> Option<&'static Path> {
     VIEWER.get().map(|context| context.key.as_path()).or_else(lobby_key)
 }
 
-#[cfg(feature = "desktop")]
+#[cfg(all(feature = "desktop", not(feature = "viewer-node")))]
 pub(crate) fn viewer_reply(request: &str) -> Option<Result<String>> {
     match VIEWER.get() {
         Some(context) => Some((context.request)(request)),
@@ -59,7 +63,7 @@ pub(crate) fn viewer_reply(request: &str) -> Option<Result<String>> {
 pub mod desktop_bridge;
 
 /// Only for standalone managed viewers. EOF also covers unexpected parent exit.
-#[cfg(feature = "desktop")]
+#[cfg(all(feature = "desktop", not(feature = "viewer-node")))]
 pub fn watch_viewer_parent() -> Result<()> {
     use std::{io::Read, thread, time::Duration};
     thread::Builder::new().name("viewer-parent".into()).spawn(|| {
@@ -76,7 +80,11 @@ pub fn watch_viewer_parent() -> Result<()> {
 
 #[cfg(feature = "desktop")]
 pub(crate) fn open_terminal(id: EndpointId) -> Result<()> {
-    let key = viewer_key().ok_or_else(|| anyhow::anyhow!("missing embedded identity"))?;
+    #[cfg(feature = "viewer-node")]
+    let key = lobby_key();
+    #[cfg(not(feature = "viewer-node"))]
+    let key = viewer_key();
+    let key = key.ok_or_else(|| anyhow::anyhow!("missing embedded identity"))?;
     desktop_bridge::open_terminal(key, id)
 }
 

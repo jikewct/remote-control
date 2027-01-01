@@ -221,11 +221,11 @@ fn show(carry: &mut Vec<u8>, b: &[u8]) {
     let _ = o.flush();
 }
 
-#[cfg(all(unix, feature = "desktop"))]
+#[cfg(all(unix, feature = "desktop", not(feature = "viewer-node")))]
 /// The device of this session window, for its 【终端】 button.
 static SESSION: std::sync::Mutex<Option<(iroh::EndpointId, String)>> = std::sync::Mutex::new(None);
 
-#[cfg(feature = "desktop")]
+#[cfg(all(feature = "desktop", not(feature = "viewer-node")))]
 pub fn set_session(id: iroh::EndpointId, name: &str) {
     #[cfg(windows)]
     let _ = crate::view::local().terminal.set((id, name.to_string()));
@@ -233,7 +233,16 @@ pub fn set_session(id: iroh::EndpointId, name: &str) {
     { *SESSION.lock().unwrap() = Some((id, name.to_string())); }
 }
 
-#[cfg(feature = "desktop")]
+#[cfg(feature = "viewer-node")]
+pub fn open_for_session() {
+    if let Some(open) = crate::view::local().terminal.get()
+        && let Err(error) = open()
+    {
+        crate::log!("terminal window: {error:#}");
+    }
+}
+
+#[cfg(all(feature = "desktop", not(feature = "viewer-node")))]
 pub fn open_for_session() {
     #[cfg(windows)]
     let session = crate::view::local().terminal.get().cloned();

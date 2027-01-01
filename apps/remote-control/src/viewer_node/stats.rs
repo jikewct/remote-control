@@ -1,0 +1,533 @@
+use super::*;
+use super::session::{privacy_rebind, rejoin_for};
+
+/// How long "Ctrl+Alt+Del did not go through" stays up.
+const NO_SAS_SHOWN: Duration = Duration::from_secs(6);
+
+/// The badge and the lines under it for a hint from the host.
+pub(super) fn hint_text(what: u8) -> Option<(&'static str, Vec<(String, String)>)> {
+    use crate::proto::{
+        HINT_ELEVATED, HINT_LOCKED, HINT_MAC_PERMISSION, HINT_NO_DISPLAY, HINT_NO_SAS, HINT_RDP, HINT_UAC,
+    };
+    let row = |k: &str, v: &str| (k.to_string(), v.to_string());
+    Some(match what {
+        HINT_RDP => (
+            tr("对方正被 Windows 远程桌面 (RDP) 占用", "Remote PC is in a Windows Remote Desktop (RDP) session"),
+            vec![
+                row(
+                    tr("原因", "Reason"),
+                    tr(
+                        "Windows RDP 会将图形桌面从控制台移走，无法直接采集画面",
+                        "Windows RDP detaches the console graphics session, preventing screen capture",
+                    ),
+                ),
+                row(
+                    tr("恢复", "Resume"),
+                    tr(
+                        "断开 Windows 远程桌面 (RDP) 后，画面会自动恢复",
+                        "Disconnect the Windows RDP session and the display will return automatically",
+                    ),
+                ),
+            ],
+        ),
+        HINT_MAC_PERMISSION => (
+            tr("对方的 Mac 还没允许录制屏幕", "The remote Mac has not allowed screen recording yet"),
+            vec![
+                row(
+                    tr("对方操作", "On the Mac"),
+                    tr(
+                        "系统设置 › 隐私与安全性 › 录屏与系统录音，打开 Remote Control，再重新打开它",
+                        "System Settings › Privacy & Security › Screen & System Audio Recording: turn on Remote Control, then reopen it",
+                    ),
+                ),
+                row(
+                    tr("键鼠", "Input"),
+                    tr("同一页的「辅助功能」也要打开 Remote Control", "Also turn it on under Accessibility on the same page"),
+                ),
+            ],
+        ),
+        HINT_NO_DISPLAY => (
+            tr("对方没有可用的屏幕", "No display available on remote PC"),
+            vec![
+                row(
+                    tr("原因", "Reason"),
+                    tr("屏幕未开启、显示器未连接或笔记本合上了盖子", "Display is off/disconnected, or laptop lid is closed"),
+                ),
+                row(
+                    tr("画面", "Display"),
+                    tr("唤醒屏幕、接上显示器或打开盖子后自动回来", "Will return automatically when a display becomes active"),
+                ),
+            ],
+        ),
+        HINT_UAC => (
+            tr(
+                "对方屏幕上有管理员确认，请对方在自己电脑上核对并操作",
+                "UAC prompt on remote PC — ask them to review and respond on their screen",
+            ),
+            vec![
+                row(
+                    tr("画面", "Display"),
+                    tr("对方处理完后自动回来", "Will return automatically once handled"),
+                ),
+                row(
+                    tr("以后", "Tip"),
+                    tr(
+                        "对方装上后台服务，就能远程点管理员确认",
+                        "Install the background service on remote PC to interact with UAC",
+                    ),
+                ),
+            ],
+        ),
+        HINT_LOCKED => (
+            tr("对方已锁屏或正在显示屏保", "Remote screen is locked or showing a screensaver"),
+            vec![row(
+                tr("恢复", "Resume"),
+                tr(
+                    "请对方在自己的电脑上退出屏保；如系统提示，请先解锁",
+                    "Ask someone at the remote computer to dismiss the screensaver or unlock the screen if prompted",
+                ),
+            )],
+        ),
+        HINT_NO_SAS => (
+            tr("Ctrl+Alt+Del 没发过去", "Could not send Ctrl+Alt+Del"),
+            vec![row(
+                tr("原因", "Reason"),
+                tr(
+                    "对方未安装或未运行 Windows 后台服务，无法远程发送 Ctrl+Alt+Del",
+                    "Windows background service is not installed or not running on the remote PC",
+                ),
+            )],
+        ),
+        HINT_ELEVATED => (
+            tr("当前焦点为管理员窗口，无法远程操作", "Focused window requires administrator privileges"),
+            vec![
+                row(
+                    tr("原因", "Reason"),
+                    tr(
+                        "被控端未安装后台服务，Windows 拦截了向管理员窗口的键鼠输入",
+                        "Remote PC has no background service, so Windows blocks input to elevated windows",
+                    ),
+                ),
+                row(
+                    tr("解决", "Fix"),
+                    tr(
+                        "在被控端安装后台服务，或切换回普通窗口即可恢复控制",
+                        "Install the background service on the remote PC, or switch back to a normal window",
+                    ),
+                ),
+            ],
+        ),
+        _ => return None,
+    })
+}
+
+const CSV_HEADER: &str = "t_s,fps,mbps,rate_mbps,path,path_rtt_ms,frame_rtt_p50_ms,frame_rtt_p95_ms,host_p50_ms,host_p95_ms,encode_p50_ms,decode_p50_ms,local_p50_ms,local_p95_ms,total_est_ms,input_p50_ms,input_p95_ms,skipped_pct,size_p50_pct,size_max_pct,key_requests,lost,decode_errors,recovered,failed,sim_dropped,fec_pct,max_gap_ms,resend_asked,resend_saved,session_epoch,window_ms,state,host_sample_seq,rx_shard_B,assembled_frames,ready_frames,picture_age_ms";
+
+/// One outstanding local write per viewer. A stalled helper cannot block stats,
+/// decoding, or shutdown. Retry failure at most three times per refresh period.
+#[derive(Default)]
+struct DirectReport {
+    observed: Option<SocketAddr>,
+    next: Option<Instant>,
+    attempts: u8,
+    pending: Option<std::thread::JoinHandle<(SocketAddr, bool)>>,
+}
+
+impl DirectReport {
+    fn observe(&mut self, conn: &Connection, request: &NodeRequest) {
+        let now = Instant::now();
+        let direct = net::direct_addr(conn);
+        if self.observed != direct {
+            self.observed = direct;
+            self.next = None;
+            self.attempts = 0;
+        }
+        if self.pending.as_ref().is_some_and(|h| h.is_finished()) {
+            let outcome = self.pending.take().unwrap().join().ok();
+            if let Some((addr, accepted)) = outcome
+                && Some(addr) == direct
+                && accepted
+            {
+                self.next = Some(now + crate::node::VIEW_HINT_TTL / 2);
+                self.attempts = 0;
+            }
+        }
+        let Some(addr) = direct else { return };
+        if self.pending.is_some() || self.next.is_some_and(|due| now < due) {
+            return;
+        }
+        self.attempts += 1;
+        let delay = if self.attempts >= 3 {
+            self.attempts = 0;
+            crate::node::VIEW_HINT_TTL / 2
+        } else {
+            Duration::from_secs(2u64.pow(self.attempts.into()))
+        };
+        self.next = Some(now + delay);
+        let request = request.clone();
+        let req = format!("direct-seen\t{}\t{addr}", conn.remote_id());
+        self.pending = std::thread::Builder::new().name("view-direct-seen".into()).spawn(crate::session_log::worker(move || {
+            let reply = request(&req);
+            let accepted = reply.is_ok_and(|reply| reply == "ok\t");
+            (addr, accepted)
+        })).ok();
+    }
+}
+
+struct StatsPanel {
+    tone: toolbar::Tone,
+    badge: String,
+    rows: Vec<(String, String)>,
+}
+
+fn format_first_frame(english: bool, metrics: Option<FirstFrameMetrics>) -> String {
+    let tr = |zh, en| if english { en } else { zh };
+    let Some(m) = metrics else {
+        return tr("等待首帧", "Waiting for first frame").to_string();
+    };
+    let dur = if m.viewer_total_ms < 1000 {
+        format!("{} ms", m.viewer_total_ms)
+    } else {
+        format!("{:.1} s", m.viewer_total_ms as f64 / 1000.0)
+    };
+    let init = match m.init_path {
+        net::PathKind::None => return dur,
+        net::PathKind::Direct => tr("直连", "Direct"),
+        net::PathKind::Relay => tr("中转", "Relay"),
+        net::PathKind::Public => tr("公共节点", "Public relay"),
+    };
+    if english {
+        format!("{dur} · initial {init}")
+    } else {
+        format!("{dur} · 初连{init}")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stats_panel(
+    english: bool,
+    paused: bool,
+    stream: Option<(u32, u32)>,
+    (fps, mbps, skipped): (u64, f64, f64),
+    (path, path_rtt): (net::PathKind, f64),
+    [host_ms, net_ms, local_ms]: [f64; 3],
+    input_ms: f64,
+    first_frame: Option<FirstFrameMetrics>,
+    degrade_hint: Option<&str>,
+) -> StatsPanel {
+    use net::PathKind;
+    use toolbar::Tone;
+
+    let tr = |zh, en| if english { en } else { zh };
+    let (path_ui, tone) = match path {
+        PathKind::None => (tr("无通路", "No path"), Tone::Bad),
+        PathKind::Direct => (tr("直连", "Direct"), Tone::Good),
+        PathKind::Relay => (tr("中转", "Relay"), Tone::Fair),
+        PathKind::Public => (tr("公共节点", "Public relay"), Tone::Bad),
+    };
+    let rtt = (path != PathKind::None && path_rtt.is_finite()).then(|| {
+        if path_rtt > 0.0 && path_rtt < 1.0 {
+            "<1 ms".to_string()
+        } else {
+            format!("{path_rtt:.0} ms")
+        }
+    });
+    let route = match &rtt {
+        Some(ms) => format!("{path_ui} · {} {ms}", tr("往返", "RTT")),
+        None => path_ui.to_string(),
+    };
+    let (tone, badge) = match (path, &rtt) {
+        _ if paused => (Tone::Bad, tr("正在找直连…", "Finding direct path…").to_string()),
+        (PathKind::Direct | PathKind::Relay, Some(ms)) => (tone, format!("{path_ui} · {ms}")),
+        _ => (tone, path_ui.to_string()),
+    };
+
+    // selected_path reports zero when absent; that is not a measured network delay.
+    let net_ms = if rtt.is_some() { net_ms } else { f64::NAN };
+    let ms = |v: f64| if v.is_finite() { format!("{v:.0} ms") } else { "—".to_string() };
+    let part = |v: f64| if v.is_finite() { format!("{v:.1}") } else { "—".to_string() };
+    let resolution = stream.map_or_else(|| "—".to_string(), |(w, h)| format!("{w}×{h}"));
+    let mut rows = vec![
+        (
+            tr("画面", "Display").to_string(),
+            format!("{resolution} · {fps} {} · {mbps:.1} Mbps", tr("帧/秒", "fps")),
+        ),
+        (tr("会话线路", "Session route").to_string(), route),
+        (tr("画面延迟约", "Display latency").to_string(), ms(host_ms + net_ms + local_ms)),
+        (
+            tr("被控端 + 网络 + 本机", "Host + Net + Local").to_string(),
+            format!("{} + {} + {} ms", part(host_ms), part(net_ms), part(local_ms)),
+        ),
+        (tr("键鼠往返", "Input RTT").to_string(), ms(input_ms)),
+        (tr("跳帧", "Skipped frames").to_string(), format!("{skipped:.1}%")),
+        (tr("打开会话到首帧", "Session to first frame").to_string(), format_first_frame(english, first_frame)),
+    ];
+    if let Some(tip) = degrade_hint {
+        rows.push((tr("网络提示", "Network tip").to_string(), tip.to_string()));
+    }
+    StatsPanel { tone, badge, rows }
+}
+
+// 所有平台将统计写入 stderr，stdout 留给 Runtime 状态协议。
+pub(super) struct StatsOptions {
+    csv: Option<PathBuf>,
+    seconds: Option<u64>,
+}
+
+impl StatsOptions {
+    pub(super) fn new(args: &ViewerOptions) -> Self {
+        Self {
+            csv: args.csv.clone(),
+            seconds: args.seconds,
+        }
+    }
+}
+
+pub(super) async fn stats_loop(
+    sh: Arc<Shared>,
+    wstate: Arc<WindowState>,
+    counters: Arc<Mutex<RxCounters>>,
+    encoder: String,
+    options: StatsOptions,
+) -> Result<()> {
+    use std::io::Write;
+    let StatsOptions { csv, seconds } = options;
+    let mut file = match &csv {
+        Some(p) => {
+            let new = !p.exists();
+            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(p)?;
+            if new {
+                writeln!(f, "{CSV_HEADER}")?;
+            }
+            Some(f)
+        }
+        None => None,
+    };
+    let mut last_path = String::new();
+    let mut last_reported_route: Option<(net::PathKind, Option<u64>)> = None;
+    let mut direct_report = DirectReport::default();
+    let mut session_epoch = 1u64;
+    let mut last_conn_id = sh.active_conn.lock().unwrap().stable_id();
+    let mut host_sample_seq = 0u64;
+    let mut stalled_since = None;
+    let mut no_present_ticks = 0u32;
+    let mut last_tick = Instant::now();
+    let mut degrade_hint: Option<String> = None;
+    let mut degrade_hint_checked: Option<Instant> = None;
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    tick.tick().await;
+    for t in 1u64.. {
+        tick.tick().await;
+        let window_ms = last_tick.elapsed().as_millis() as u64;
+        last_tick = Instant::now();
+        if sh.quit.load(Ordering::Relaxed) || wstate.closed.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let picture_age = sh.last_picture.lock().unwrap().map(|p| p.elapsed().as_secs_f64() * 1000.0);
+        let age_str = picture_age.map_or_else(String::new, |a| format!("{a:.1}"));
+        let conn = sh.active_conn.lock().unwrap().clone();
+        let conn_id = conn.stable_id();
+        if conn_id != last_conn_id {
+            last_conn_id = conn_id;
+            session_epoch += 1;
+        }
+        let reconnecting = sh.reconnecting.load(Ordering::Relaxed) || match conn.close_reason() {
+            Some(reason) if privacy_rebind(&reason) || rejoin_for(&reason, sh.silent.load(Ordering::SeqCst)).is_some() => true,
+            Some(_) => return Ok(()),
+            None => false,
+        };
+        if reconnecting {
+            if let Some(f) = file.as_mut() {
+                writeln!(
+                    f,
+                    "{t},0,0.00,,none,,,,,,,,,,,,,,,,,,,,,,,,,,{session_epoch},{window_ms},reconnecting,,0,0,0,{age_str}",
+                )?;
+            }
+            if seconds.is_some_and(|s| t >= s) {
+                window::close();
+                return Ok(());
+            }
+            continue;
+        }
+        let r = std::mem::take(&mut *sh.render.lock().unwrap());
+        let host_opt = sh.host.lock().unwrap().take();
+        let host_seq_str = if host_opt.is_some() {
+            host_sample_seq += 1;
+            host_sample_seq.to_string()
+        } else {
+            String::new()
+        };
+        let host = host_opt.unwrap_or_default();
+        let has_host = !host_seq_str.is_empty();
+        let inp = std::mem::take(&mut *sh.input_rtt.lock().unwrap());
+        let k = std::mem::take(&mut *counters.lock().unwrap());
+        let (path, path_addr, path_rtt) = net::selected_path(&conn);
+        if path_addr != last_path {
+            log!("path now {path_addr} ({path_rtt:.0} ms); open: {}", net::describe_paths(&conn));
+            // path_addr 仅用于检测变化；日志通过选中路径重新提取脱敏后的地址。
+            if let Some((previous, _)) = last_reported_route {
+                sh.trace.record(|| tracing::info!(target: "route", previous = path_kind_code(previous),
+                    current = path_kind_code(path), rtt_ms = %format_rtt_wire(path, path_rtt), "Connection route changed"));
+                connect::log_selected_route(&sh.trace, &conn);
+            }
+            last_path = path_addr;
+        }
+        let rtt_bucket = if path == net::PathKind::None || !path_rtt.is_finite() || path_rtt <= 0.0 {
+            None
+        } else if path_rtt < 1.0 {
+            Some(0)
+        } else {
+            Some(path_rtt.round() as u64)
+        };
+        let route_key = (path, rtt_bucket);
+        if last_reported_route != Some(route_key) {
+            last_reported_route = Some(route_key);
+            route_status(path, path_rtt);
+        }
+        direct_report.observe(&conn, &sh.node_request);
+        let ms = |us: u32| us as f64 / 1000.0;
+        let (host_ms, local_ms) = (percentile(&r.host_ms, 50.0), percentile(&r.local_ms, 50.0));
+        // One way for a whole frame: its round trip minus the ack's way back.
+        let frame_rtt = ms(host.frame_rtt_p50_us);
+        let net_ms = (frame_rtt - path_rtt / 2.0).max(path_rtt / 2.0);
+        let total = host_ms + net_ms + local_ms;
+        let (in50, in95) = (percentile(&inp, 50.0), percentile(&inp, 95.0));
+        let skipped = host.skipped_pm as f64 / 10.0;
+        let mbps = k.bytes as f64 * 8.0 / 1e6;
+        let rate_mbps = host.rate_kbps as f64 / 1000.0;
+        let decode_ms = percentile(&r.decode_ms, 50.0);
+        #[cfg(windows)]
+        let stream = wstate.stream_size();
+        #[cfg(not(windows))]
+        let stream = Some(*wstate.stream.lock().unwrap()).filter(|&(w, h)| w > 0 && h > 0);
+        let paused = sh.paused.load(Ordering::Relaxed);
+        let first_frame = *sh.startup.first_frame.lock().unwrap();
+        let degraded = paused
+            || path == net::PathKind::Public
+            || (path == net::PathKind::Relay && path_rtt.is_finite() && path_rtt >= 150.0);
+        let active_degrade_hint = if degraded {
+            if degrade_hint_checked.is_none_or(|t| t.elapsed() >= Duration::from_secs(15)) {
+                let en = is_en();
+                degrade_hint = tokio::task::spawn_blocking(move || crate::doctor::session_degrade_hint(en))
+                    .await
+                    .ok()
+                    .flatten();
+                degrade_hint_checked = Some(Instant::now());
+            }
+            degrade_hint.as_deref()
+        } else {
+            None
+        };
+        let StatsPanel { tone, badge, rows } = stats_panel(
+            is_en(),
+            paused,
+            stream,
+            (r.presented, mbps, skipped),
+            (path, path_rtt),
+            [host_ms, net_ms, local_ms],
+            in50,
+            first_frame,
+            active_degrade_hint,
+        );
+        let raw_hint = sh.hint.load(Ordering::Relaxed);
+        // 只复用每秒的统计快照。静态桌面没有新帧很常见，持续收到完整帧却不再呈现才报警。
+        let interval = if sh.trace.enabled(tracing::Level::TRACE) { 5 } else { 30 };
+        if t % interval == 0 {
+            sh.trace.record(|| tracing::debug!(target: "performance", path = path_kind_code(path), rtt_ms = %format_rtt_wire(path, path_rtt),
+                fps = r.presented, bitrate_mbps = %format_args!("{mbps:.2}"), lost = k.lost, ready_frames = k.ready_frames,
+                decode_errors = r.errors, resolution = %stream.map_or_else(|| "unknown".into(), |(w, h)| format!("{w}x{h}")), paused, window_ms, "Session statistics"));
+        }
+        let monitoring = first_frame.is_some() && !paused && raw_hint == crate::proto::HINT_NONE
+            && !sh.waiting.load(Ordering::Relaxed) && !sh.reconnecting.load(Ordering::Relaxed)
+            && wstate.focused.load(Ordering::Relaxed);
+        if !monitoring || r.presented > 0 || k.ready_frames == 0 {
+            no_present_ticks = 0;
+            if !monitoring { stalled_since = None; }
+            if r.presented > 0 && let Some(start) = stalled_since.take() {
+                sh.trace.record(|| tracing::info!(target: "performance", elapsed_ms = Instant::now().duration_since(start).as_millis(), "Presentation resumed"));
+            }
+        } else {
+            no_present_ticks += 1;
+            if no_present_ticks == 3 && stalled_since.is_none() {
+                stalled_since = Some(Instant::now());
+                sh.trace.record(|| tracing::warn!(target: "performance", ready_frames = k.ready_frames, decode_errors = r.errors, "Frames received without presentation"));
+            }
+        }
+        let hint = hint_text(raw_hint);
+        let no_sas = sh.no_sas.lock().unwrap().is_some_and(|t| t.elapsed() < NO_SAS_SHOWN);
+        let shown = if no_sas && matches!(raw_hint, crate::proto::HINT_NONE | crate::proto::HINT_ELEVATED) {
+            hint_text(crate::proto::HINT_NO_SAS)
+        } else {
+            hint
+        };
+        match shown {
+            Some((text, lines)) => toolbar::update(toolbar::Tone::Bad, text.to_string(), [lines, rows].concat(), true),
+            None => toolbar::update(tone, badge, rows, paused),
+        }
+        let my_window = net::path_congestion(&conn).map_or(0, |c| c.0 / 1000);
+        let stats_line = format!(
+            "{t:>4}s {:>3} fps {mbps:>5.1}/{rate_mbps:>4.1} Mbps {} {path_rtt:>5.1} ms | host {host_ms:>5.1} (enc {:>4.1}) net {net_ms:>5.1} local {local_ms:>5.1} = {total:>5.1} ms | decode {decode_ms:>4.1} ms | input {in50:>5.1}/{in95:>5.1} ms | skip {skipped:>4.1}% | size {:>3}/{:>4}% | lost {} keyreq {} resent {}/{} | fec {} rec {} fail {} gap {:.0} ms | own window {my_window} KB",
+            r.presented,
+            net::path_label(path),
+            ms(host.encode_p50_us),
+            host.size_p50_pct,
+            host.size_max_pct,
+            k.lost,
+            k.key_requests,
+            k.resend_saved,
+            k.resend_asked,
+            k.fec_pct,
+            k.recovered,
+            k.failed,
+            r.max_gap_ms,
+        );
+        if !crate::session_log::write(&stats_line) {
+            eprintln!("{stats_line}");
+        }
+        if let Some(f) = file.as_mut() {
+            let state = if paused {
+                "paused"
+            } else if !sh.first_present.is_completed() {
+                "waiting_first"
+            } else {
+                "active"
+            };
+            let rate_str = if has_host { format!("{rate_mbps:.2}") } else { String::new() };
+            let fr50_str = if has_host { format!("{frame_rtt:.2}") } else { String::new() };
+            let fr95_str = if has_host { format!("{:.2}", ms(host.frame_rtt_p95_us)) } else { String::new() };
+            let enc_str = if has_host { format!("{:.2}", ms(host.encode_p50_us)) } else { String::new() };
+            let skip_str = if has_host { format!("{skipped:.1}") } else { String::new() };
+            let sz50_str = if has_host { host.size_p50_pct.to_string() } else { String::new() };
+            let szmax_str = if has_host { host.size_max_pct.to_string() } else { String::new() };
+            writeln!(
+                f,
+                "{t},{},{mbps:.2},{rate_str},{},{path_rtt:.2},{fr50_str},{fr95_str},{host_ms:.2},{:.2},{enc_str},{decode_ms:.2},{local_ms:.2},{:.2},{total:.2},{in50:.2},{in95:.2},{skip_str},{sz50_str},{szmax_str},{},{},{},{},{},{},{},{:.1},{},{},{session_epoch},{window_ms},{state},{host_seq_str},{},{},{},{age_str}",
+                r.presented,
+                net::path_label(path),
+                percentile(&r.host_ms, 95.0),
+                percentile(&r.local_ms, 95.0),
+                k.key_requests,
+                k.lost,
+                r.errors,
+                k.recovered,
+                k.failed,
+                k.sim_dropped,
+                k.fec_pct,
+                r.max_gap_ms,
+                k.resend_asked,
+                k.resend_saved,
+                k.rx_shard_bytes,
+                k.frames,
+                k.ready_frames,
+            )?;
+        }
+        if t == 1 {
+            log!("encoder on host: {encoder}");
+        }
+        if seconds.is_some_and(|s| t >= s) {
+            window::close();
+            return Ok(());
+        }
+    }
+    bail!("unreachable")
+}

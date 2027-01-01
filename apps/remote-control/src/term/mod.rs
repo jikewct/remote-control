@@ -50,7 +50,9 @@ pub use protocol::{
 };
 pub use shell::shell;
 #[cfg(feature = "desktop")]
-pub use shell::{open_for_session, open_window, set_session};
+pub use shell::{open_for_session, open_window};
+#[cfg(all(feature = "desktop", not(feature = "viewer-node")))]
+pub use shell::set_session;
 
 #[cfg(test)]
 mod tests {

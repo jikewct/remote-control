@@ -22,6 +22,9 @@ mod node;
 pub use node::{AccessPolicy, PeerAccess, Node, Options as NodeOptions, RelayEvent, RelayOptions};
 #[cfg(feature = "embedded")]
 pub mod embedded;
+/// 由宿主应用注入的本机节点 IPC 请求入口，供命令和桌面会话共享。
+#[cfg(feature = "embedded")]
+pub type NodeRequest = std::sync::Arc<dyn Fn(&str) -> anyhow::Result<String> + Send + Sync>;
 #[cfg_attr(unix, path = "unix/pipe.rs")]
 mod pipe;
 mod proto;
@@ -216,6 +219,7 @@ enum Cmd {
     /// (strangers on the LAN and with codes too, after the confirmation popup).
     Host(host::HostArgs),
     #[cfg(feature = "desktop")]
+    #[cfg(not(feature = "viewer-node"))]
     /// Connect to a host and show its screen.
     View(view::ViewArgs),
     #[cfg(win_mac_desktop)]
@@ -443,6 +447,7 @@ enum DesktopCmd {
     /// Simulated session window for UI preview builds.
     #[cfg(feature = "preview")]
     #[command(hide = true)]
+    #[cfg(not(feature = "viewer-node"))]
     PreviewView {
         #[arg(long, default_value = "台式机")]
         name: String,
@@ -736,6 +741,7 @@ pub fn run_cli() -> Result<()> {
             r
         }
         #[cfg(feature = "desktop")]
+        #[cfg(not(feature = "viewer-node"))]
         Cmd::View(a) => {
             trace::init("view");
             view::run(a)
@@ -902,6 +908,7 @@ fn run_desktop(cmd: DesktopCmd) -> Result<()> {
         #[cfg(target_os = "macos")]
         DesktopCmd::PrivacyOverlay => anyhow::bail!("privacy-overlay is only used on Windows"),
         #[cfg(feature = "preview")]
+        #[cfg(not(feature = "viewer-node"))]
         DesktopCmd::PreviewView { name, no_display, fullscreen } => view::run_preview(&name, no_display, fullscreen),
         #[cfg(feature = "preview")]
         DesktopCmd::PreviewCtlbar { name } => {

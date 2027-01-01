@@ -6,6 +6,7 @@ publish.workspace = true
 
 [features]
 embedded = []
+viewer-node = ["embedded", "desktop"]
 # A lobby that draws a made-up device list and does nothing else: no node,
 # no service, no network, no tray icon. For trying out the look next to the
 # real lobby (`--features preview`, run with `lobby --key <a throwaway key>`).

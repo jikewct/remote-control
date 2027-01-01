@@ -552,6 +552,7 @@ static SETTINGS: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::
 
 /// Local shortcuts use physical modifiers regardless of the PC command-key preference.
 pub fn init_keys(key: &std::path::Path) {
+    #[cfg(not(feature = "viewer-node"))]
     let _ = PROFILE.set(profile_id(key));
     let _ = SETTINGS.set(crate::store::settings_path(key));
     reload_hotkeys();
@@ -3179,7 +3180,15 @@ pub fn create(state: Arc<WindowState>, title: &str, client: (u32, u32)) -> Resul
     win.setToolbarStyle(NSWindowToolbarStyle::UnifiedCompact);
     win.setTitlebarSeparatorStyle(NSTitlebarSeparatorStyle::Automatic);
     win.setToolbar(Some(&toolbar));
-    let fitted_frame = NSScreen::mainScreen(mtm).map(|screen| {
+    // 本地回归测试只允许在第二块真实显示器建窗，找不到时直接报错。
+    let secondary = cfg!(all(debug_assertions, feature = "viewer-node"))
+        && std::env::var_os("AIDESK_TEST_VIEWER_SECOND_SCREEN").is_some();
+    let screen = if secondary {
+        Some(NSScreen::screens(mtm).iter().nth(1).ok_or_else(|| anyhow::anyhow!("missing second display"))?)
+    } else {
+        NSScreen::mainScreen(mtm)
+    };
+    let fitted_frame = screen.map(|screen| {
         let visible = screen.visibleFrame();
         let max_content = win.contentRectForFrameRect(visible);
         let (sw, sh) = (client.0.max(1) as f64, client.1.max(1) as f64);
@@ -3197,7 +3206,7 @@ pub fn create(state: Arc<WindowState>, title: &str, client: (u32, u32)) -> Resul
         win.center();
     }
     #[cfg(not(feature = "preview"))]
-    if !title.is_empty() {
+    if !secondary && !title.is_empty() {
         let autosave = if window::detached() {
             format!("RcViewer.detached.{title}")
         } else {

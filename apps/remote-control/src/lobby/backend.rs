@@ -2261,7 +2261,13 @@ impl Backend {
         self.sh.changed();
     }
 
+    #[cfg(feature = "viewer-node")]
+    pub fn control(&self, _id: EndpointId, _name: &str) {
+        self.sh.note(Tone::Err, crate::i18n::tr("请从 AIDesk 打开远程桌面", "Open the desktop from AIDesk").to_owned());
+    }
+
     /// Opens a session window to `id` (one per device).
+    #[cfg(not(feature = "viewer-node"))]
     pub fn control(&self, id: EndpointId, name: &str) {
         if PREVIEW {
             let Ok(exe) = std::env::current_exe() else { return };
@@ -2826,6 +2832,7 @@ fn cached_hevc_hint<T: Clone>(caps: Option<&T>, extra: &[String]) -> Option<T> {
 }
 
 #[cfg(windows)]
+#[cfg(not(feature = "viewer-node"))]
 fn session(sh: &Arc<Sh>, id: EndpointId, name: &str, device_code: Option<String>, click_at: Instant) -> Result<()> {
     let path = sh.key.with_file_name(format!("session-{}.log", id.fmt_short()));
     let sink = match open_session_log(&path) {
@@ -2846,6 +2853,7 @@ fn session(sh: &Arc<Sh>, id: EndpointId, name: &str, device_code: Option<String>
 }
 
 #[cfg(windows)]
+#[cfg(not(feature = "viewer-node"))]
 fn session_in_process(sh: &Arc<Sh>, id: EndpointId, name: &str, device_code: Option<String>, click_at: Instant, trace: crate::view::ViewerTrace) -> Result<()> {
     let device = sh.snap.lock().unwrap().me.parse().context("missing local device identity")?;
     let source = ViewerSource { sh: sh.clone(), _outbound_user: sh.outbound_users.clone(), device };
@@ -2919,6 +2927,7 @@ fn session_in_process(sh: &Arc<Sh>, id: EndpointId, name: &str, device_code: Opt
 #[cfg(not(windows))]
 /// Runs `view` with a session key of its own and the node's proof for it,
 /// following its `@status` lines. Errors are what the user is told.
+#[cfg(not(feature = "viewer-node"))]
 fn session(sh: &Arc<Sh>, id: EndpointId, name: &str, device_code: Option<String>, click_at: Instant) -> Result<()> {
     // 非 Windows 大厅为子进程生成一次性会话身份。只把公钥提交给本机节点签发证明。
     let session_key = SecretKey::generate();
@@ -3625,5 +3634,30 @@ mod tests {
         assert!(!make(false, false, PLATFORM_MACOS).can_remote_update());
         assert!(!make(true, true, PLATFORM_WINDOWS).can_remote_update());
         assert!(!make(true, true, PLATFORM_MACOS).can_remote_update());
+    }
+}
+
+// 大厅的文件传输仍需解析节点计划，与 Viewer 启动和端点所有权无关。
+#[cfg(feature = "viewer-node")]
+impl crate::view::DialPlan {
+    pub(crate) fn from_node(body: &str) -> Result<Self> {
+        Self::parse(&format!("ok\t{body}"), &[], false)
+    }
+    pub(crate) fn policy(&self) -> net::Relays {
+        net::Relays {
+            own: self.own.clone(),
+            theirs: self.via.iter().filter(|u| net::public_index(u).is_none()).cloned().collect(),
+            public: self.public,
+            keep: false,
+            token: None,
+        }
+    }
+
+    pub(crate) fn cacheable(&self) -> bool {
+        if self.via.is_empty() {
+            return !self.public;
+        }
+        let offers_public = self.via.iter().any(|u| net::public_index(u).is_some());
+        !offers_public || (self.public && net::public_relays().iter().all(|u| self.via.iter().any(|v| rc_net::select::same_relay(v, u))))
     }
 }

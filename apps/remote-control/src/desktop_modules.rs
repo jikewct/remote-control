@@ -112,7 +112,13 @@ mod vdisplay;
 mod vdisplay_driver;
 mod video_rx;
 mod video_tx;
+// 平台窗口只能绑定一套输入队列、画质与渲染状态。
+#[cfg(not(feature = "viewer-node"))]
 mod view;
+#[cfg(feature = "viewer-node")]
+use viewer_node as view;
+#[cfg(feature = "viewer-node")]
+mod viewer_node;
 #[cfg(windows)]
 mod vp;
 #[cfg(all(test, windows))]
