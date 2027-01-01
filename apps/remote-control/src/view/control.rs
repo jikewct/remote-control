@@ -178,11 +178,11 @@ pub(super) fn spawn_ctrl_read(
     let reader = sh.paused.begin_reader();
     let notify_pause = pause_route.map(|(ep, conn)| {
         let (tx, rx) = tokio::sync::watch::channel((false, 0));
-        rt.spawn(crate::session_log::task(watch_public_pause(ep, conn, rx)));
+        rt.spawn(crate::session_log::task(watch_public_pause(ep, conn, rx, sh.trace.clone())));
         tx
     });
     let task = rt.spawn(crate::session_log::task(async move {
-        sh.trace.record(|| tracing::trace!(target: "task", "Control reader started"));
+        sh.trace.record(|| tracing::debug!(target: "task", "Control reader started"));
         let mut missing_pin = None;
         while let Ok(m) = read_msg(&mut recv).await {
             *sh.last_heard.lock().unwrap() = Instant::now();

@@ -71,7 +71,12 @@ impl Visit for TextEvent {
     }
 
     fn record_str(&mut self, field: &Field, value: &str) {
-        self.record_debug(field, &format_args!("{}", value.replace(['\r', '\n'], " ")));
+        let value = value.replace(['\r', '\n', '\t'], " ");
+        if value.contains([' ', '"']) {
+            self.record_debug(field, &value);
+        } else {
+            self.record_debug(field, &format_args!("{value}"));
+        }
     }
 }
 
@@ -105,8 +110,8 @@ where
         let summary = format!("[{}] {}", meta.target(), text.message);
         writeln!(writer, "{} {:<5} {summary:<56} {location}", Local::now().format("%H:%M:%S%.3f"), meta.level())?;
         if !text.fields.is_empty() {
-            let separator = if text.fields.len() <= 3 { " " } else { "\n    " };
-            writeln!(writer, "    {}", text.fields.join(separator))?;
+            // 一个事件只占一行摘要和一行参数，长行由查看器按窗口宽度软换行。
+            writeln!(writer, "    {}", text.fields.join(" "))?;
         }
         Ok(())
     }
@@ -311,6 +316,8 @@ mod tests {
                 file = trace.path().unwrap().to_owned();
                 line = line!() + 1;
                 trace.record(|| tracing::info!(target: "ui", previous = 15, current = 30, "Frame rate changed"));
+                trace.record(|| tracing::info!(target: "test", standalone = false, relay_only = false, no_public = true,
+                    private_display = false, fps = "auto", mbps = "auto", encoder = "Example HEVC Encoder", "Viewer options"));
                 trace.record(|| tracing::debug!(target: "control", "Debug marker"));
                 trace.record(|| tracing::trace!(target: "control", "Trace marker"));
                 Ok(())
@@ -318,6 +325,7 @@ mod tests {
             let log = fs::read_to_string(file).unwrap();
             assert!(log.contains(&format!("view/session_trace.rs:{line}")), "{log}");
             assert!(log.contains("previous=15 current=30"));
+            assert!(log.lines().any(|line| line == r#"    standalone=false relay_only=false no_public=true private_display=false fps=auto mbps=auto encoder="Example HEVC Encoder""#), "{log}");
             assert_eq!(log.contains("Debug marker"), level >= LevelFilter::DEBUG);
             assert_eq!(log.contains("Trace marker"), level == LevelFilter::TRACE);
             fs::remove_dir_all(dir).unwrap();

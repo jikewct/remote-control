@@ -374,6 +374,12 @@ pub(super) async fn stats_loop(
         let (path, path_addr, path_rtt) = net::selected_path(&conn);
         if path_addr != last_path {
             log!("path now {path_addr} ({path_rtt:.0} ms); open: {}", net::describe_paths(&conn));
+            // path_addr 仅用于检测变化；日志通过选中路径重新提取脱敏后的地址。
+            if let Some((previous, _)) = last_reported_route {
+                sh.trace.record(|| tracing::info!(target: "route", previous = path_kind_code(previous),
+                    current = path_kind_code(path), rtt_ms = %format_rtt_wire(path, path_rtt), "Connection route changed"));
+                connection::log_selected_route(&sh.trace, &conn);
+            }
             last_path = path_addr;
         }
         let rtt_bucket = if path == net::PathKind::None || !path_rtt.is_finite() || path_rtt <= 0.0 {
@@ -441,7 +447,7 @@ pub(super) async fn stats_loop(
         if t % interval == 0 {
             sh.trace.record(|| tracing::debug!(target: "performance", path = path_kind_code(path), rtt_ms = %format_rtt_wire(path, path_rtt),
                 fps = r.presented, bitrate_mbps = %format_args!("{mbps:.2}"), lost = k.lost, ready_frames = k.ready_frames,
-                decode_errors = r.errors, size = ?stream, paused, window_ms, "Session statistics"));
+                decode_errors = r.errors, resolution = %stream.map_or_else(|| "unknown".into(), |(w, h)| format!("{w}x{h}")), paused, window_ms, "Session statistics"));
         }
         let monitoring = first_frame.is_some() && !paused && raw_hint == crate::proto::HINT_NONE
             && !sh.waiting.load(Ordering::Relaxed) && !sh.reconnecting.load(Ordering::Relaxed)

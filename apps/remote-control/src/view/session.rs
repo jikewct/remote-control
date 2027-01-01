@@ -306,7 +306,7 @@ async fn run_control_writer(
     input_epoch: Instant,
     trace: ViewerTrace,
 ) {
-    trace.record(|| tracing::trace!(target: "task", "Control writer started"));
+    trace.record(|| tracing::debug!(target: "task", "Control writer started"));
     let mut pacer = MousePacer::default();
     let mut current: Option<(SendStream, Option<mpsc::UnboundedReceiver<Msg>>)> = None;
     let mut active_lock_keys: Option<watch::Receiver<u8>> = None;
@@ -331,7 +331,7 @@ async fn run_control_writer(
                         active_lock_keys = None;
                         continue;
                     }
-                    trace.record(|| tracing::trace!(target: "control", "Control writer bound"));
+                    trace.record(|| tracing::debug!(target: "control", "Control writer bound"));
                     current = Some((stream, Some(conn_ctrl_rx)));
                     set_lock_keys_supported(*lock_keys.borrow_and_update());
                     active_lock_keys = Some(lock_keys);
@@ -342,7 +342,7 @@ async fn run_control_writer(
                     active_lock_keys = None;
                     pacer = MousePacer::default();
                     current = None;
-                    trace.record(|| tracing::trace!(target: "control", "Control writer unbound"));
+                    trace.record(|| tracing::debug!(target: "control", "Control writer unbound"));
                     // 丢弃旧输入，仅保留持久设置。释放旧队列后，旧连接的关键帧请求不会进入新流。
                     let mut drained = Vec::new();
                     drain_stale_inputs_for_reconnect(&mut ctrl_rx, &mut drained);
@@ -744,7 +744,7 @@ impl ViewerSession {
         let (read, lock_keys, dpi) =
             spawn_ctrl_read(rt, sh.clone(), self.frames.clone(), recv, clip.clone(), info_tx, route.public_pause_route(conn), !self.view_only);
         if let Some((lan_ep, lan_conn)) = route.lan_upgrade_route(conn) {
-            rt.spawn(crate::session_log::task(connection::watch_lan_upgrade(lan_ep, lan_conn)));
+            rt.spawn(crate::session_log::task(connection::watch_lan_upgrade(lan_ep, lan_conn, sh.trace.clone())));
         }
         // 关键帧请求只属于当前连接。写任务解绑时会一起丢弃这个接收端。
         let (video_ctrl_tx, video_ctrl_rx) = mpsc::unbounded_channel();
@@ -766,7 +766,7 @@ impl ViewerSession {
     // video_rx::run 会重置帧队列代次，因此必须在允许接收新画面时才调用。
     fn start_video_receiver(&self, rt: &tokio::runtime::Handle, pending: &mut PendingConnection) -> tokio::task::JoinHandle<()> {
         let sim = (self.sim_loss > 0.0).then(|| crate::lossim::LossSim::new(self.sim_loss, self.sim_burst, now_us() ^ 0x9E37_79B9_7F4A_7C15));
-        self.shared.trace.record(|| tracing::trace!(target: "task", "Starting video receiver"));
+        self.shared.trace.record(|| tracing::debug!(target: "task", "Starting video receiver"));
         rt.spawn(crate::session_log::task(video_rx::run(
             pending.conn.clone(),
             self.frames.clone(),
@@ -843,7 +843,7 @@ fn complete_initial_handshake(
                 }
                 // 先启动控制和媒体接收，再等待画面参数，避免阻塞负责产生这些参数的任务。
                 let mut pending = session.start_connection_readers(rt.handle(), route, &conn, send, recv, services.clipboard.as_ref());
-                sh.trace.record(|| tracing::trace!(target: "stream", "Control stream opened and readers started"));
+                sh.trace.record(|| tracing::debug!(target: "stream", "Control stream opened and readers started"));
                 let video = session.start_video_receiver(rt.handle(), &mut pending);
                 sh.trace.record(|| tracing::debug!(target: "handshake", timeout_ms = 18000, approval_timeout_ms = 55000, "Waiting for host response"));
                 let picture = rt.block_on(while_open(Some(&conn), wait_for_initial_picture(sh, &conn, &mut pending.info_rx)))?;
@@ -940,6 +940,7 @@ async fn wait_for_initial_picture(sh: &Shared, conn: &Connection, info_rx: &mut 
 
 // 主机切换后台服务时，先让出启动时间，再刷新线路。单次拨号失败仍可在截止时间内重试。
 async fn redial_during_initial_handoff(route: &mut Route, sh: &Shared, deadline: Instant) -> Result<Connection> {
+    let mut attempt = 0;
     log!("host is handing off during initial connect; retrying...");
     loop {
         let now = Instant::now();
@@ -947,12 +948,15 @@ async fn redial_during_initial_handoff(route: &mut Route, sh: &Shared, deadline:
             return Err(anyhow!("{}", close_text(net::CLOSE_HANDOFF)));
         }
         tokio::time::sleep(Duration::from_secs(1).min(deadline - now)).await;
-        if let Err(e) = route.refresh_from_node().await {
+        attempt += 1;
+        sh.trace.record(|| tracing::debug!(target: "reconnect", attempt, "Retrying initial host handoff"));
+        if let Err(e) = route.refresh_from_node(&sh.trace, "handoff").await {
+            sh.trace.record(|| tracing::debug!(target: "reconnect", attempt, "Handoff route refresh failed"));
             log!("refresh route: {e:#}");
             continue;
         }
         *sh.active_ep.lock().unwrap() = route.lease.clone();
-        match route.dial(Duration::from_secs(5)).await {
+        match route.dial(Duration::from_secs(5), &sh.trace, "handoff", attempt).await {
             net::DialResult::Connected(c) => return Ok(c),
             net::DialResult::Failed(e) => log!("initial handoff reconnect dial failed: {e:#}"),
             net::DialResult::TimedOut => log!("initial handoff reconnect dial timed out"),
@@ -1154,7 +1158,7 @@ impl ReconnectManager {
 
             // 先停止旧连接的所有接收任务，再解绑写流。窗口、播放器和共享控制队列继续使用。
             self.begin_reconnect(message);
-            self.session.shared.trace.record(|| tracing::trace!(target: "task", "Cancelling previous connection readers"));
+            self.session.shared.trace.record(|| tracing::debug!(target: "task", "Cancelling previous connection readers"));
             active.read.abort();
             active.video.abort();
             active.uni.abort();
@@ -1253,9 +1257,11 @@ impl ReconnectManager {
         let route = &mut self.route;
         let sh = &self.session.shared;
         if let Err(e) = route.switch(want).await {
+            sh.trace.record(|| tracing::warn!(target: "route", relay_only = want, "Route switch failed, restoring previous route"));
             log!("route: {e:#}; back to the one before");
             let back = !want;
             if let Err(e) = route.switch(back).await {
+                sh.trace.failure("restore_route", &e);
                 log!("route: {e:#}");
                 sh.quit.store(true, Ordering::Release);
                 closed_status(tr("连接已断开", "Disconnected").to_string());
@@ -1344,14 +1350,17 @@ impl ReconnectManager {
             // 一轮尝试包括刷新线路、拨号、重发 Hello 和确认画面。只有明确拒绝才进入拒绝处理。
             attempt_number += 1;
             self.session.shared.trace.record(|| tracing::debug!(target: "reconnect", attempt_number, delay_ms = wait.as_millis(), "Starting reconnect attempt"));
-            match self.try_reconnect(rescope, attempt_scope, rejoin.is_some()).await {
+            match self.try_reconnect(rescope, attempt_scope, rejoin.is_some(), attempt_number).await {
                 Ok(active) => {
                     let (path, _, rtt) = net::selected_path(&active.conn);
                     self.session.shared.trace.record(|| tracing::debug!(target: "reconnect", attempt_number, rtt_ms = %format_rtt_wire(path, rtt), "Connection restored"));
                     self.session.shared.trace.reconnected(started.elapsed(), path_kind_code(path));
                     return Some(active);
                 }
-                Err(ReconnectFailure::Retry) => continue,
+                Err(ReconnectFailure::Retry) => {
+                    self.session.shared.trace.record(|| tracing::debug!(target: "reconnect", attempt_number, "Reconnect attempt incomplete, scheduling retry"));
+                    continue;
+                }
                 Err(ReconnectFailure::Stop) => return None,
                 Err(ReconnectFailure::Exhausted) => break,
                 Err(ReconnectFailure::Refused(reason)) => {
@@ -1385,7 +1394,9 @@ impl ReconnectManager {
         if route.relay_only && !route.link.testing_relay() && started.elapsed() >= RELAY_TRY {
             log!("no connection through the relay in {} s: 自动 instead", RELAY_TRY.as_secs());
             crate::toolbar::update(crate::toolbar::Tone::Fair, tr("中转连不上，改回自动…", "Relay unreachable, back to Auto…").into(), vec![], true);
+            sh.trace.record(|| tracing::debug!(target: "reconnect", elapsed_ms = started.elapsed().as_millis(), "Retrying with automatic route selection"));
             if let Err(e) = route.switch(false).await {
+                sh.trace.failure("switch_to_auto", &e);
                 log!("route: {e:#}");
                 return false;
             }
@@ -1396,10 +1407,11 @@ impl ReconnectManager {
     }
 
     // 刷新可能更换端点。在耗时操作后重复检查窗口是否关闭，避免退出后仍发布新连接。
-    async fn try_reconnect(&mut self, rescope: bool, attempt_scope: u64, automatic: bool) -> Result<ActiveConnection, ReconnectFailure> {
+    async fn try_reconnect(&mut self, rescope: bool, attempt_scope: u64, automatic: bool, attempt: u32) -> Result<ActiveConnection, ReconnectFailure> {
         let sh = &self.session.shared;
         let wstate = &self.state;
-        if let Err(e) = self.route.refresh_from_node().await {
+        if let Err(e) = self.route.refresh_from_node(&sh.trace, "reconnect").await {
+            sh.trace.record(|| tracing::debug!(target: "reconnect", attempt, "Route refresh failed"));
             log!("refresh route: {e:#}");
             return Err(ReconnectFailure::Retry);
         }
@@ -1409,7 +1421,7 @@ impl ReconnectManager {
             return Err(ReconnectFailure::Stop);
         }
 
-        let new_conn = match self.route.dial(Duration::from_secs(5)).await {
+        let new_conn = match self.route.dial(Duration::from_secs(5), &sh.trace, "reconnect", attempt).await {
             net::DialResult::Connected(c) => c,
             net::DialResult::Failed(e) => {
                 log!("reconnect dial failed: {e:#}");

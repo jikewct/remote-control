@@ -74,6 +74,20 @@ impl DialPlan {
         Ok(Self { addrs, via, own, public })
     }
 
+    // 只取解析后的线路字段，不能记录原始 IPC 响应、会话证明或中转 URL 中的认证参数。
+    #[track_caller]
+    pub(crate) fn log_received(&self, trace: &ViewerTrace, source: &str, reason: &str, elapsed: Duration) {
+        let caller = std::panic::Location::caller();
+        trace.record(|| {
+            tracing::info!(target: "node", viewer_caller = %source_at(caller.file(), caller.line()),
+                source, reason, elapsed_ms = elapsed.as_millis(), direct_count = self.addrs.len(),
+                via_count = self.via.len(), own_count = self.own.len(), public = self.public, "Received connection plan from local node");
+            tracing::debug!(target: "node", viewer_caller = %source_at(caller.file(), caller.line()),
+                source, reason, addrs = %socket_addresses(&self.addrs), via = %relay_addresses(&self.via),
+                own = %relay_addresses(&self.own), public = self.public, "Connection plan received");
+        });
+    }
+
     pub(crate) fn policy(&self) -> net::Relays {
         net::Relays {
             own: self.own.clone(),
@@ -137,13 +151,18 @@ impl Link {
         self.plan_source == DialPlanSource::Node
     }
 
-    fn new(a: &ViewArgs, provider: EndpointProvider, proof: String, plan_source: DialPlanSource) -> Result<Link> {
+    fn new(a: &ViewArgs, provider: EndpointProvider, proof: String, plan_source: DialPlanSource, trace: &ViewerTrace) -> Result<Link> {
         // 先复制参数，过滤公共中转时不改动 ViewArgs，分离窗口仍能读取原始选项。
         let mut own = a.relay.clone();
         let mut theirs = a.via.clone();
         if a.no_public {
-            own.retain(|u| net::public_index(u).is_none());
-            theirs.retain(|u| net::public_index(u).is_none());
+            for (role, urls) in [("own", &mut own), ("via", &mut theirs)] {
+                urls.retain(|url| {
+                    let keep = net::public_index(url).is_none();
+                    if !keep { log_skipped_relay(trace, role, url, true); }
+                    keep
+                });
+            }
         }
         let mut via = theirs.clone();
         // 节点返回空中转列表可能表示仅允许局域网连接。只有静态线路才补全默认中转。
@@ -210,7 +229,7 @@ impl Link {
     /// `--no-public` and keeping fallback addresses if the node momentarily has
     /// none (e.g. during a host restart). Callers replace the endpoint rather
     /// than editing its live relay map.
-    fn merge_dial(&mut self, plan: DialPlan) {
+    fn merge_dial(&mut self, plan: DialPlan, trace: &ViewerTrace) {
         // 节点能收紧公共中转策略，但不能放宽用户在启动时明确禁止的选项。
         let allow_public = plan.public && !self.no_public;
         self.relays.public = allow_public;
@@ -229,6 +248,8 @@ impl Link {
             for a in ordinary {
                 if !merged.contains(&a) {
                     merged.push(a);
+                } else {
+                    trace.record(|| tracing::debug!(target: "dial", address = %a, action = "skip_duplicate", "Direct candidate"));
                 }
             }
             for &old in &self.addrs {
@@ -245,12 +266,16 @@ impl Link {
         for a in ephemeral {
             if !self.addrs.contains(&a) {
                 self.addrs.push(a);
+            } else {
+                trace.record(|| tracing::debug!(target: "dial", address = %a, action = "skip_duplicate", "Direct candidate"));
             }
         }
 
         let mut new_own: Vec<RelayUrl> = Vec::new();
         for u in plan.own {
-            if net::public_index(&u).is_none() && !new_own.contains(&u) {
+            if net::public_index(&u).is_some() || new_own.contains(&u) {
+                log_skipped_relay(trace, "own", &u, true);
+            } else {
                 new_own.push(u);
             }
         }
@@ -259,6 +284,7 @@ impl Link {
         let mut new_via: Vec<RelayUrl> = Vec::new();
         for u in plan.via {
             if (!allow_public && net::public_index(&u).is_some()) || new_via.contains(&u) {
+                log_skipped_relay(trace, "via", &u, !allow_public);
                 continue;
             }
             new_via.push(u);
@@ -315,15 +341,35 @@ impl Link {
 /// primary relay set: 只走中转 then tests that relay (see [`testing_relay`]).
 pub(super) const RELAY_TRY: Duration = Duration::from_secs(10);
 
-async fn dial_link(ep: &Endpoint, link: &mut Link, relay_only: bool, limit: Duration) -> (net::DialResult, net::DialFunnel) {
+async fn dial_link(
+    ep: &Endpoint, link: &mut Link, relay_only: bool, limit: Duration, trace: &ViewerTrace, phase: &str, attempt: u32,
+) -> (net::DialResult, net::DialFunnel) {
     // 候选地址和中转由同一份 Link 生成。返回值同时包含连接结果和本次各阶段的计时。
     let (addrs, relays) = link.dial_parts(relay_only);
+    log_effective_plan(trace, link, relay_only, &addrs, &relays);
+    trace.record(|| tracing::debug!(target: "dial", phase, attempt, timeout_ms = limit.as_millis(),
+        direct_count = addrs.len(), relay_count = relays.len(), "Dial candidates"));
     let outcome = net::connect_with_fallback(ep, link.id, &addrs, &relays, &[], crate::proto::ALPN, limit, || None).await;
+    let funnel = &outcome.funnel;
+    let result = match &outcome.result {
+        net::DialResult::Connected(conn) => {
+            log_selected_route(trace, conn);
+            "connected"
+        }
+        net::DialResult::TimedOut => "timed_out",
+        net::DialResult::Failed(_) => "failed",
+    };
+    trace.record(|| tracing::debug!(target: "dial", phase, attempt, result,
+        lan = funnel.lan_v4, overlay = funnel.overlay_v4, wan = funnel.wan_v4, ipv6 = funnel.ipv6,
+        relays = funnel.relay_count, warmup_ms = funnel.warmup_wait_ms, primary_ms = funnel.primary_elapsed_ms,
+        total_ms = funnel.total_elapsed_ms, fallback = %funnel.fallback_reason.as_ref().map_or_else(|| "none".into(), |r| format!("{r:?}")),
+        clear_timeout = funnel.clear_ip_addrs_timed_out, stale_addresses = outcome.poisoned_addrs, "Dial timing breakdown"));
     // 遇到失效地址只清理本次查看器的候选，避免覆盖节点并发学到的新地址。
     if outcome.poisoned_addrs {
         // This viewer has its own UDP socket. The node's id-only clear would
         // discard addresses learned by a newer Meet while our dial was in flight.
         log!("stale direct address caused handshake abort; cleared this viewer's cached addresses");
+        trace.record(|| tracing::debug!(target: "dial", removed = %socket_addresses(&link.addrs), "Cleared stale direct candidates"));
         link.addrs.clear();
     }
     (outcome.result, outcome.funnel)
@@ -359,11 +405,13 @@ async fn local_node_reply(req: String) -> Option<String> {
 }
 
 /// Read fresh candidates without changing the current endpoint's relay or pin map.
-async fn refresh_link_from_node(link: &mut Link) -> Result<bool> {
+async fn refresh_link_from_node(link: &mut Link, trace: &ViewerTrace, reason: &str) -> Result<bool> {
     // 静态配置没有可查询的计划，直接返回未变更，让调用者沿用原端点。
     if !link.uses_node() {
         return Ok(false);
     }
+    let started = Instant::now();
+    trace.record(|| tracing::debug!(target: "node", reason, "Refreshing connection plan"));
     let plan = match &mut link.provider {
         #[cfg(windows)]
         EndpointProvider::Shared { source, confirmed } => {
@@ -373,14 +421,43 @@ async fn refresh_link_from_node(link: &mut Link) -> Result<bool> {
             plan
         }
         EndpointProvider::Session(_) => {
-            let Some(raw) = local_node_reply(format!("dial\t{}", link.id)).await else { return Ok(false) };
+            let Some(raw) = local_node_reply(format!("dial\t{}", link.id)).await else {
+                trace.record(|| tracing::debug!(target: "node", reason, "No node reply, keeping previous routes"));
+                return Ok(false);
+            };
             parse_dial_reply(&raw).ok_or_else(|| anyhow!("invalid refreshed dial plan"))?
         }
     };
+    // 返回值与当前计划完全相同时只写摘要，仍执行原合并流程（包括临时地址处理）。
+    if plan.addrs != link.addrs || plan.via != link.via || plan.own != link.relays.own || plan.public != link.relays.public {
+        plan.log_received(trace, "local_node", reason, started.elapsed());
+    } else {
+        trace.record(|| tracing::debug!(target: "node", reason, elapsed_ms = started.elapsed().as_millis(), "Node returned current routes"));
+    }
     // 先合并地址再比较中转配置。返回 false 也可能已经获得新的直连地址。
     let before = link.relays.clone();
-    link.merge_dial(plan);
+    let old = trace.enabled(tracing::Level::DEBUG).then(|| (link.addrs.clone(), link.via.clone()));
+    link.merge_dial(plan, trace);
+    if let Some((old_addrs, old_via)) = old {
+        log_plan_changes(trace, &old_addrs, &old_via, &before, link);
+    }
     Ok(before != link.relays)
+}
+
+// 先比较合并后的真实状态，避免把旧地址回退误报为删除；绝不格式化携带 token 的 Relays。
+fn log_plan_changes(trace: &ViewerTrace, old: &[SocketAddr], via: &[RelayUrl], before: &net::Relays, link: &Link) {
+    trace.record(|| {
+        if old == link.addrs && via == link.via && before == &link.relays {
+            tracing::debug!(target: "dial", direct_count = old.len(), relay_count = via.len(), "Connection plan unchanged");
+            return;
+        }
+        let (retained, added): (Vec<_>, Vec<_>) = link.addrs.iter().copied().partition(|a| old.contains(a));
+        let removed: Vec<_> = old.iter().copied().filter(|a| !link.addrs.contains(a)).collect();
+        tracing::debug!(target: "dial", added = %socket_addresses(&added), retained = %socket_addresses(&retained),
+            removed = %socket_addresses(&removed), previous_via = %relay_addresses(via), via = %relay_addresses(&link.via),
+            previous_own = %relay_addresses(&before.own), own = %relay_addresses(&link.relays.own),
+            public_changed = before.public != link.relays.public, "Connection plan changes");
+    });
 }
 
 // merge_dial keeps fallbacks. Only a new port on the same WAN IP supersedes
@@ -409,7 +486,7 @@ pub(super) fn run_lobby_viewer(args: &ViewArgs, launch: LobbyLaunch, trace: View
     let plan = &launch.plan;
     // 节点确认原计划后还要复核实际生效的中转策略，避免把受 CLI 限制的窗口接到错误的共享端点。
     let provider = EndpointProvider::Shared { source: source.clone(), confirmed: source.confirms(plan) };
-    let mut link = Link::new(args, provider, String::new(), DialPlanSource::Node)?;
+    let mut link = Link::new(args, provider, String::new(), DialPlanSource::Node, &trace)?;
     if let EndpointProvider::Shared { confirmed, .. } = &mut link.provider {
         *confirmed &= plan.own == link.relays.own && plan.via == link.via && plan.public == link.relays.public;
         trace.record(|| tracing::info!(target: "runtime", owner = "lobby", plan_confirmed = *confirmed, "Using lobby runtime and connection plan"));
@@ -440,13 +517,14 @@ fn needs_node_discovery(args: &ViewArgs) -> bool {
 
 // 使用与大厅相同的 dial-proof 请求。私钥只留在本进程，本机节点仅签发临时公钥并返回线路。
 // 返回 None 表示没有可用的 IPC 服务，此时才允许回到本地密钥和静态配置。
-fn discover_node_link(args: &mut ViewArgs, request: impl FnOnce(&str) -> Result<String>) -> Result<Option<(Link, EndpointId)>> {
+fn discover_node_link(args: &mut ViewArgs, trace: &ViewerTrace, request: impl FnOnce(&str) -> Result<String>) -> Result<Option<(Link, EndpointId)>> {
     // 手动指定线路、独立模式或父进程已给凭据时不再查找节点。
     if !needs_node_discovery(args) {
         return Ok(None);
     }
     // 只把临时公钥送往节点。请求失败和成功返回后校验失败采用不同处理方式。
     let secret = SecretKey::generate();
+    let started = Instant::now();
     let reply = match request(&format!("dial-proof\t{}\t{}", args.id, secret.public())) {
         Ok(reply) => reply,
         #[cfg(windows)]
@@ -457,22 +535,32 @@ fn discover_node_link(args: &mut ViewArgs, request: impl FnOnce(&str) -> Result<
     let body = reply.strip_prefix("ok\t").ok_or_else(|| anyhow!("local node did not issue a dial plan"))?;
     let (proof, plan, issuer) = crate::lobby::dial_proof_reply(body, secret.public())?;
     // 只有通过校验的候选才合入启动参数，分屏再用签发者身份验证后续证明。
-    args.apply_dial_plan(DialPlan::from_node(plan)?);
-    let link = Link::new(args, EndpointProvider::Session(secret), proof.to_owned(), DialPlanSource::Node)?;
+    let plan = DialPlan::from_node(plan)?;
+    plan.log_received(trace, "local_ipc", "initial", started.elapsed());
+    args.apply_dial_plan(plan);
+    let link = Link::new(args, EndpointProvider::Session(secret), proof.to_owned(), DialPlanSource::Node, trace)?;
     Ok(Some((link, issuer)))
 }
 
 fn prepare_process_link(args: &mut ViewArgs, trace: &ViewerTrace) -> Result<(Link, Option<EndpointId>)> {
     // 计划来源和凭据来源分开判断。例如嵌入入口已有节点计划，但仍由本机设备签发证明。
-    trace.record(|| tracing::trace!(target: "node", stdin_proof = args.proof_stdin, explicit_key = args.key.is_some(),
+    trace.record(|| tracing::debug!(target: "node", stdin_proof = args.proof_stdin, explicit_key = args.key.is_some(),
         discover = needs_node_discovery(args), "Selecting credential source"));
-    let supplied_plan = args.proof_stdin;
+    // 大厅子进程和分屏接到的是父进程已筛选的参数，不能把它们误标为节点原始回复。
     #[cfg(feature = "embedded")]
-    let supplied_plan = supplied_plan || crate::embedded::viewer_key().is_some();
+    let from_runtime = crate::embedded::viewer_key().is_some();
+    #[cfg(not(feature = "embedded"))]
+    let from_runtime = false;
+    if !from_runtime && (args.proof_stdin || !needs_node_discovery(args)) {
+        trace.record(|| tracing::debug!(target: "node", source = if args.proof_stdin { "parent" } else { "arguments" },
+            addrs = %socket_addresses(&args.addr), via = %relay_addresses(&args.via), own = %relay_addresses(&args.relay),
+            no_public = args.no_public, "Supplied connection routes"));
+    }
+    let supplied_plan = args.proof_stdin || from_runtime;
     if !supplied_plan && needs_node_discovery(args) {
         trace.record(|| tracing::debug!(target: "node", "Requesting routes and session proof over local IPC"));
         let request = |request: &str| request_local_node(request, Duration::from_millis(250));
-        if let Some((link, issuer)) = discover_node_link(args, request)? {
+        if let Some((link, issuer)) = discover_node_link(args, trace, request)? {
             trace.record(|| tracing::info!(target: "node", "Local node issued session proof"));
             return Ok((link, Some(issuer)));
         }
@@ -489,7 +577,7 @@ fn prepare_process_link(args: &mut ViewArgs, trace: &ViewerTrace) -> Result<(Lin
     };
     // 保留计划来源供首拨失败和断线恢复使用，不能仅凭是否带 --key 推断。
     let plan_source = if supplied_plan { DialPlanSource::Node } else { DialPlanSource::Static };
-    Ok((Link::new(args, EndpointProvider::Session(secret), proof, plan_source)?, issuer))
+    Ok((Link::new(args, EndpointProvider::Session(secret), proof, plan_source, trace)?, issuer))
 }
 
 pub(super) fn run_process_viewer(mut args: ViewArgs, trace: ViewerTrace) -> Result<()> {
@@ -593,7 +681,8 @@ fn prepare_and_run_viewer(args: &ViewArgs, environment: ViewerEnvironment<'_>) -
     // 窗口与后台配置同步线程共用同一 QualitySession，不依赖线程当前绑定的设备。
     let _ = quality.trace.set(trace.clone());
     trace.record(|| tracing::debug!(target: "session", standalone = args.standalone, relay_only = args.relay_only,
-        no_public = args.no_public, private_display = args.private_display, fps = ?args.fps, mbps = ?args.mbps,
+        no_public = args.no_public, private_display = args.private_display, fps = %args.fps.map_or_else(|| "auto".into(), |v| v.to_string()),
+        mbps = %args.mbps.map_or_else(|| "auto".into(), |v| v.to_string()),
         "Viewer options"));
     let epoch = Instant::now();
     let (sender, receiver) = mpsc::unbounded_channel();
@@ -825,17 +914,51 @@ fn relay_address(url: &RelayUrl) -> String {
     }
 }
 
-fn log_candidates(trace: &ViewerTrace, direct: &[SocketAddr], relays: &[RelayUrl], attempt: u32, limit: Duration) {
+fn log_skipped_relay(trace: &ViewerTrace, role: &str, relay: &RelayUrl, exclude_public: bool) {
+    trace.record(|| {
+        let action = if exclude_public && net::public_index(relay).is_some() { "skip_public" } else { "skip_duplicate" };
+        tracing::debug!(target: "dial", role, address = %relay_address(relay), action, "Relay candidate");
+    });
+}
+
+fn socket_addresses(addrs: &[SocketAddr]) -> String {
+    format!("[{}]", addrs.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "))
+}
+
+fn relay_addresses(relays: &[RelayUrl]) -> String {
+    format!("[{}]", relays.iter().map(relay_address).collect::<Vec<_>>().join(", "))
+}
+
+// 这里记录的是交给底层拨号器的候选。QUIC 会并行探路，不能把未选中的地址一概当作失败。
+fn log_effective_plan(trace: &ViewerTrace, link: &Link, relay_only: bool, direct: &[SocketAddr], relays: &[RelayUrl]) {
     if !trace.enabled(tracing::Level::DEBUG) { return; }
     trace.record(|| {
-        tracing::debug!(target: "dial", attempt, timeout_ms = limit.as_millis(), direct_count = direct.len(), relay_count = relays.len(), "Dial candidates");
-        for (index, addr) in direct.iter().enumerate() {
-            tracing::debug!(target: "dial", index, address = %addr, "Direct candidate");
+        tracing::debug!(target: "dial", plan_source = if link.uses_node() { "node" } else { "static" },
+            relay_only, no_public = link.no_public, public_allowed = link.endpoint_relays(relay_only).public,
+            direct = %socket_addresses(direct), relays = %relay_addresses(relays),
+            own = %relay_addresses(&link.relays.own), primary = %relay_addresses(&link.primary), "Effective connection plan");
+        for (index, addr) in link.addrs.iter().enumerate() {
+            let action = if relay_only { "skip_relay_only" } else { "submit" };
+            tracing::debug!(target: "dial", index, address = %addr, action, "Direct candidate");
         }
-        for (index, relay) in relays.iter().enumerate() {
-            tracing::debug!(target: "dial", index, address = %relay_address(relay), "Relay candidate");
+        for (index, relay) in link.via.iter().enumerate() {
+            let public = net::public_index(relay).is_some();
+            let action = if relays.contains(relay) { "submit" } else if public { "skip_public" } else { "skip_non_primary" };
+            tracing::debug!(target: "dial", index, address = %relay_address(relay), public, action, "Relay candidate");
         }
     });
+}
+
+// 选路只读取已选路径的类型和脱敏地址，不把底层路径描述或完整 URL 写入会话文件。
+pub(super) fn log_selected_route(trace: &ViewerTrace, conn: &Connection) {
+    if !trace.enabled(tracing::Level::DEBUG) { return; }
+    for path in conn.paths().iter().filter(|p| p.is_selected()) {
+        trace.record(|| match path.remote_addr() {
+            iroh::TransportAddr::Ip(addr) => tracing::debug!(target: "route", transport = "direct", address = %addr, "Selected connection route"),
+            iroh::TransportAddr::Relay(url) => tracing::debug!(target: "route", transport = "relay", address = %relay_address(url), "Selected connection route"),
+            _ => (),
+        });
+    }
 }
 
 fn start_initial_dial<'a>(runtime: &'a tokio::runtime::Runtime, args: &ViewArgs, mut link: Link, trace: ViewerTrace) -> InitialDialTask<'a> {
@@ -846,7 +969,7 @@ fn start_initial_dial<'a>(runtime: &'a tokio::runtime::Runtime, args: &ViewArgs,
     let (cancel, mut cancelled) = tokio::sync::oneshot::channel();
     let task = runtime.spawn(crate::session_log::task(async move {
         // 绑定和拨号都可取消。获得租约之后，取消路径也必须区分自建端点和借用端点。
-        trace.record(|| tracing::trace!(target: "task", "Initial dial task started"));
+        trace.record(|| tracing::debug!(target: "task", "Initial dial task started"));
         trace.record(|| tracing::debug!(target: "endpoint", plan = ?link.plan_source, provider = if matches!(&link.provider, EndpointProvider::Session(_)) {"session"} else {"shared"},
             public_allowed = link.relays.public, own_relays = link.relays.own.len(), "Endpoint policy"));
         let bind_start = Instant::now();
@@ -860,9 +983,8 @@ fn start_initial_dial<'a>(runtime: &'a tokio::runtime::Runtime, args: &ViewArgs,
             elapsed_ms = bind_start.elapsed().as_millis(), "Endpoint ready"));
         log!("viewer startup: endpoint creation {} ms", bind_start.elapsed().as_millis());
         // 先保存地址快照，拨号内部可能移除失败的候选，恢复时仍需比较新旧端口。
-        trace.record(|| tracing::trace!(target: "endpoint", "Endpoint lease acquired"));
+        trace.record(|| tracing::debug!(target: "endpoint", "Endpoint lease acquired"));
         let (tried_addrs, relays) = link.dial_parts(relay_only);
-        log_candidates(&trace, &tried_addrs, &relays, 1, limit);
         trace.record(|| tracing::info!(target: "dial", relay_only, direct_count = tried_addrs.len(), relay_count = relays.len(),
             timeout_ms = limit.as_millis(), "Starting initial dial"));
         log!("initial dial ({}): {} direct addr(s), {} relay(s)", if relay_only { "relay-only" } else { "auto" }, tried_addrs.len(), relays.len());
@@ -874,10 +996,10 @@ fn start_initial_dial<'a>(runtime: &'a tokio::runtime::Runtime, args: &ViewArgs,
                 lease.close_owned().await;
                 bail!("viewer closed")
             }
-            result = dial_link(&lease.endpoint, &mut link, relay_only, limit) => result,
+            result = dial_link(&lease.endpoint, &mut link, relay_only, limit, &trace, "initial", 1) => result,
         };
         // 超时和网络错误仍是有效的首拨结果，交给统一恢复逻辑判断能否重试。
-        trace.record(|| tracing::trace!(target: "task", "Initial dial task completed"));
+        trace.record(|| tracing::debug!(target: "task", "Initial dial task completed"));
         Ok((lease, DialAttempt { link, relay_only, tried_addrs, started_at, outcome, funnel }))
     }));
     InitialDialTask { runtime, task, cancel: Some(cancel) }
@@ -902,6 +1024,8 @@ fn retry_failed_initial_dial(
     if attempt.relay_only {
         // 强制中转和指定中转测试都要求保持原线路约束，切换到自动线路会违背用户选择。
         if args.relay_only || link.testing_relay() {
+            trace.record(|| tracing::debug!(target: "dial", forced = args.relay_only, primary = link.testing_relay(),
+                "Automatic retry disabled by relay policy"));
             return Ok(false);
         }
         trace.record(|| tracing::info!(target: "dial", "Retrying with automatic route selection"));
@@ -911,11 +1035,7 @@ fn retry_failed_initial_dial(
         attempt.relay_only = false;
         *lease = runtime.block_on(while_open(None, link.open(false)))??;
         // 沿用首拨的计时起点，仅替换本次拨号的结果和统计。此分支结束后不再刷新地址重试。
-        if trace.enabled(tracing::Level::DEBUG) {
-            let (direct, relays) = link.dial_parts(false);
-            log_candidates(trace, &direct, &relays, 2, Duration::from_secs(15));
-        }
-        (attempt.outcome, attempt.funnel) = runtime.block_on(while_open(None, dial_link(&lease.endpoint, link, false, Duration::from_secs(15))))?;
+        (attempt.outcome, attempt.funnel) = runtime.block_on(while_open(None, dial_link(&lease.endpoint, link, false, Duration::from_secs(15), trace, "retry", 2)))?;
     } else if link.uses_node() {
         // 自动线路可能碰到节点尚未上线或旧地址失效。把刷新、等待上线和重拨一起纳入窗口关闭监听。
         trace.record(|| tracing::info!(target: "dial", "Refreshing candidate addresses before retry"));
@@ -924,6 +1044,7 @@ fn retry_failed_initial_dial(
             runtime.block_on(while_open(None, refresh_candidates_and_redial(lease, link, &attempt.tried_addrs, trace)))??;
     } else {
         // 手动提供的自动线路没有大厅候选地址来源，保留原始失败原因。
+        trace.record(|| tracing::debug!(target: "dial", "Static routes have no node refresh"));
         return Ok(false);
     }
     Ok(true)
@@ -939,7 +1060,7 @@ async fn refresh_candidates_and_redial(
     // 清除端点记住的旧 IP 路径，只有中转配置变化才重建端点。
     lease.endpoint.clear_ip_addrs(link.id).await;
     // 刷新函数先合并候选地址，返回值只表示中转配置是否改变。仅地址变化时可以沿用端点。
-    let changed = refresh_link_from_node(link).await?;
+    let changed = refresh_link_from_node(link, trace, "retry").await?;
     trace.record(|| tracing::debug!(target: "dial", previous_direct_count = tried_addrs.len(), updated_direct_count = link.addrs.len(),
         endpoint_rebuild = changed, "Connection plan refreshed"));
     if changed {
@@ -948,11 +1069,19 @@ async fn refresh_candidates_and_redial(
     }
     let (_, relays) = link.dial_parts(false);
     // 地址未变且有中转时跳过刚失败的公网地址，否则只移除已被替换的端口。
-    if link.addrs == tried_addrs && !relays.is_empty() {
+    let before_prune = trace.enabled(tracing::Level::DEBUG).then(|| link.addrs.clone());
+    let skip_failed_wan = link.addrs == tried_addrs && !relays.is_empty();
+    if skip_failed_wan {
         link.addrs.retain(|addr| net::is_lan(addr.ip()));
     } else {
         // 同一公网 IP 出现新端口时才淘汰已试过的旧端口，端口顺序变化不会触发淘汰。
         prune_replaced_wan(&mut link.addrs, tried_addrs);
+    }
+    if let Some(previous) = before_prune {
+        for addr in previous.iter().filter(|a| !link.addrs.contains(a)) {
+            trace.record(|| tracing::debug!(target: "dial", address = %addr,
+                reason = if skip_failed_wan { "failed_wan" } else { "replaced_port" }, "Removed retry candidate"));
+        }
     }
     // 有新的物理局域网地址就立即尝试直连。否则若有中转，先短暂等待端点上线，
     // 即使等待超时也继续拨号。
@@ -960,14 +1089,11 @@ async fn refresh_candidates_and_redial(
     let has_fresh_physical_lan =
         link.addrs.iter().any(|addr| addr.port() != 0 && !tried_addrs.contains(addr) && rc_net::select::is_physical_on_link(*addr));
     if !relays.is_empty() && !has_fresh_physical_lan {
-        let _ = tokio::time::timeout(Duration::from_millis(1200), lease.endpoint.online()).await;
+        let online = tokio::time::timeout(Duration::from_millis(1200), lease.endpoint.online()).await.is_ok();
+        trace.record(|| tracing::debug!(target: "dial", online, timeout_ms = 1200, "Retry endpoint wait completed"));
     }
     // 自动线路重拨另有 10 秒预算，上面的上线等待不占用这段时间。
-    if trace.enabled(tracing::Level::DEBUG) {
-        let (direct, relays) = link.dial_parts(false);
-        log_candidates(trace, &direct, &relays, 2, Duration::from_secs(10));
-    }
-    Ok(dial_link(&lease.endpoint, link, false, Duration::from_secs(10)).await)
+    Ok(dial_link(&lease.endpoint, link, false, Duration::from_secs(10), trace, "retry", 2).await)
 }
 
 // 恢复机会用完后再生成面向用户的错误，避免把可恢复的首拨失败提前报告给界面。
@@ -1048,18 +1174,6 @@ fn finish_dial_and_run_session(
     };
 
     // 现在才等待解码能力，探测与网络并行的部分不计入额外等待时间。
-    trace.record(|| tracing::debug!(target: "dial", lan = initial_dial.funnel.lan_v4, overlay = initial_dial.funnel.overlay_v4,
-        wan = initial_dial.funnel.wan_v4, ipv6 = initial_dial.funnel.ipv6, relays = initial_dial.funnel.relay_count, warmup_ms = initial_dial.funnel.warmup_wait_ms,
-        primary_ms = initial_dial.funnel.primary_elapsed_ms, total_ms = initial_dial.funnel.total_elapsed_ms, fallback = ?initial_dial.funnel.fallback_reason, "Dial timing breakdown"));
-    if trace.enabled(tracing::Level::DEBUG) {
-        for path in conn.paths().iter().filter(|p| p.is_selected()) {
-            trace.record(|| match path.remote_addr() {
-                iroh::TransportAddr::Ip(addr) => tracing::debug!(target: "dial", address = %addr, "Selected direct address"),
-                iroh::TransportAddr::Relay(url) => tracing::debug!(target: "dial", address = %relay_address(url), "Selected relay"),
-                _ => (),
-            });
-        }
-    }
     let (presentation, hevc_caps) = display.resolve_decoder(&mut initial_dial);
     if hevc_caps.is_err() {
         trace.record(|| tracing::warn!(target: "render", "Decoder probe failed, falling back to H.264"));
@@ -1130,18 +1244,20 @@ impl Route {
         Ok(())
     }
 
-    pub(super) async fn dial(&mut self, limit: Duration) -> net::DialResult {
+    pub(super) async fn dial(&mut self, limit: Duration, trace: &ViewerTrace, phase: &str, attempt: u32) -> net::DialResult {
         // 重连继续使用 Route 保存的当前线路，首拨统计不会被后续尝试覆盖。
-        let (res, _) = dial_link(&self.ep, &mut self.link, self.relay_only, limit).await;
+        let (res, _) = dial_link(&self.ep, &mut self.link, self.relay_only, limit, trace, phase, attempt).await;
         res
     }
 
     /// Queries the local node for fresh candidate addresses and relays before
     /// reconnecting. No-op for static routes and
     /// bounded so a stalled/absent pipe never blocks reconnect.
-    pub(super) async fn refresh_from_node(&mut self) -> Result<()> {
-        let changed = refresh_link_from_node(&mut self.link).await?;
+    pub(super) async fn refresh_from_node(&mut self, trace: &ViewerTrace, reason: &str) -> Result<()> {
+        let changed = refresh_link_from_node(&mut self.link, trace, reason).await?;
         // 借用的端点每次恢复都要重新向节点申请，即使中转列表没有变化。
+        trace.record(|| tracing::debug!(target: "reconnect", reason, policy_changed = changed,
+            borrowed = self.lease.borrowed, rebuild = changed || self.lease.borrowed, "Endpoint refresh decision"));
         if changed || self.lease.borrowed {
             self.switch(self.relay_only).await?;
         }
@@ -1169,7 +1285,7 @@ fn new_live_wan<'a>(reply: &str, seen: &'a mut Vec<SocketAddr>) -> &'a [SocketAd
 
 /// Per control stream: idle until the host reports public-only, then at most
 /// four local lookups and six distinct probes, all on this viewer's own endpoint.
-pub(super) async fn watch_public_pause(ep: Endpoint, conn: Connection, mut paused: tokio::sync::watch::Receiver<(bool, u64)>) {
+pub(super) async fn watch_public_pause(ep: Endpoint, conn: Connection, mut paused: tokio::sync::watch::Receiver<(bool, u64)>, trace: ViewerTrace) {
     let id = conn.remote_id();
     let mut next_lookup = tokio::time::Instant::now();
     let mut episode = 0;
@@ -1183,6 +1299,7 @@ pub(super) async fn watch_public_pause(ep: Endpoint, conn: Connection, mut pause
                 Err(_) => return,
             },
         };
+        trace.record(|| tracing::debug!(target: "task", episode, "Public relay pause probe started"));
         let probe = async {
             use futures_util::StreamExt;
             let mut paths = conn.paths_stream();
@@ -1206,6 +1323,7 @@ pub(super) async fn watch_public_pause(ep: Endpoint, conn: Connection, mut pause
                     continue;
                 }
                 for &addr in new_live_wan(&reply, &mut seen) {
+                    trace.record(|| tracing::debug!(target: "route", episode, address = %addr, "Probing live WAN candidate"));
                     ep.try_direct_addr(id, addr);
                 }
                 if seen.len() >= MAX_LIVE_WAN_PROBES {
@@ -1268,7 +1386,8 @@ async fn local_node_reply_or_closed(conn: &Connection, cmd: String) -> Option<St
 }
 
 /// Discover fresh physical LAN and EasyTier paths on an active node-managed session.
-pub(super) async fn watch_lan_upgrade(ep: Endpoint, conn: Connection) {
+pub(super) async fn watch_lan_upgrade(ep: Endpoint, conn: Connection, trace: ViewerTrace) {
+    trace.record(|| tracing::debug!(target: "task", "Direct route monitor started"));
     use iroh::Watcher;
     const POLL_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -1285,12 +1404,27 @@ pub(super) async fn watch_lan_upgrade(ep: Endpoint, conn: Connection) {
             && let Some(candidates) = parse_live_direct(&reply, rc_net::select::is_physical_on_link)
         {
             let paths = conn.paths();
+            let mut open = [false; 2];
+            let mut physical_selected = false;
             let open_ips = paths.iter().filter_map(|p| match p.remote_addr() {
-                iroh::TransportAddr::Ip(a) => Some((*a, p.is_selected() && rc_net::select::is_physical_on_link(*a))),
+                iroh::TransportAddr::Ip(a) => {
+                    let selected = p.is_selected() && rc_net::select::is_physical_on_link(*a);
+                    physical_selected |= selected;
+                    for i in 0..2 { open[i] |= candidates[i] == Some(*a); }
+                    Some((*a, selected))
+                }
                 _ => None,
             });
             let probes = due_direct_probes(candidates, open_ips, &last_probes, net_gen, Instant::now());
-            for (candidate, last) in probes.into_iter().zip(&mut last_probes) {
+            for (index, (candidate, last)) in probes.into_iter().zip(&mut last_probes).enumerate() {
+                if let Some(addr) = candidates[index] {
+                    let action = if candidate.is_some() { "probe" }
+                        else if open[index] { "already_open" }
+                        else if index == 1 && physical_selected { "physical_selected" }
+                        else { "cooldown" };
+                    trace.record(|| tracing::debug!(target: "route", kind = if index == 0 { "lan" } else { "easytier" },
+                        address = %addr, action, network_generation = net_gen, "Live direct candidate"));
+                }
                 if let Some(addr) = candidate {
                     if conn.close_reason().is_some() {
                         return;
@@ -1315,6 +1449,47 @@ pub(super) async fn watch_lan_upgrade(ep: Endpoint, conn: Connection) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plan_logs_keep_addresses_ordered_and_redact_relay_secrets() {
+        use tracing::level_filters::LevelFilter;
+        let id = SecretKey::generate().public();
+        let dir = std::env::temp_dir().join(format!("viewer-plan-{id}"));
+        let plan = DialPlan::from_node("192.168.1.7:80,127.0.0.1:45\thttps://user:secret@relay.example:7843/private?token=sensitive\t\t0").unwrap();
+        for level in [LevelFilter::INFO, LevelFilter::DEBUG] {
+            let mut file = PathBuf::new();
+            ViewerTrace::run(&dir.join("device.key"), "peer", None, id, "cli", Some(level), |trace| {
+                file = trace.path().unwrap().to_owned();
+                plan.log_received(&trace, "local_ipc", "initial", Duration::from_millis(6));
+                let mut link = cli_link(&["--proof-stdin"]);
+                let old = (link.addrs.clone(), link.via.clone(), link.relays.clone());
+                let mut refreshed = plan.clone();
+                refreshed.via.push(plan.via[0].clone());
+                refreshed.via.push(net::PUBLIC_RELAYS[0].parse().unwrap());
+                link.merge_dial(refreshed, &trace);
+                log_plan_changes(&trace, &old.0, &old.1, &old.2, &link);
+                log_plan_changes(&trace, &link.addrs, &link.via, &link.relays, &link);
+                let (direct, relays) = link.dial_parts(true);
+                log_effective_plan(&trace, &link, true, &direct, &relays);
+                Ok(())
+            }).unwrap();
+            let log = std::fs::read_to_string(file).unwrap();
+            assert!(log.contains("elapsed_ms=6 direct_count=2 via_count=1 own_count=0 public=false"), "{log}");
+            for sensitive in ["user:secret", "sensitive", "/private", "token="] {
+                assert!(!log.contains(sensitive));
+            }
+            if level == LevelFilter::DEBUG {
+                assert!(log.lines().any(|line| line.contains("addrs=[192.168.1.7:80, 127.0.0.1:45] via=[relay.example")
+                    && line.contains(":7843] own=[] public=false")), "{log}");
+                assert!(log.contains("action=skip_duplicate") && log.contains("action=skip_public"));
+                assert!(log.contains("action=skip_relay_only") && log.contains("action=submit"));
+                assert!(log.contains("Connection plan changes") && log.contains("Connection plan unchanged"));
+            } else {
+                assert!(!log.contains("192.168.") && !log.contains("relay.example"));
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn relay_log_excludes_credentials_and_query() {
@@ -1417,7 +1592,7 @@ mod tests {
         let peer = args.id;
         let device = SecretKey::from_bytes(&[3; 32]);
         // 只替换 IPC 传输，使用真实签名和解析逻辑。地址是计划中的测试数据，无需连接该端口。
-        let (link, issuer) = discover_node_link(&mut args, |request| {
+        let (link, issuer) = discover_node_link(&mut args, &ViewerTrace::default(), |request| {
             let session = request.strip_prefix(&format!("dial-proof\t{peer}\t")).unwrap().parse()?;
             let proof = crate::ident::issue(&device, session);
             Ok(format!("ok\t{proof}\t127.0.0.1:45001\t\t\t1\tpeer"))
@@ -1446,20 +1621,20 @@ mod tests {
             &["--relay", "https://relay.example/"],
         ] {
             let mut args = viewer_args(flags);
-            assert!(discover_node_link(&mut args, |_| panic!("unexpected IPC for {flags:?}")).unwrap().is_none());
+            assert!(discover_node_link(&mut args, &ViewerTrace::default(), |_| panic!("unexpected IPC for {flags:?}")).unwrap().is_none());
         }
     }
 
     #[test]
     fn cli_distinguishes_unavailable_node_from_invalid_reply() {
         let mut args = viewer_args(&[]);
-        assert!(discover_node_link(&mut args, |_| Err(anyhow!("offline"))).unwrap().is_none());
+        assert!(discover_node_link(&mut args, &ViewerTrace::default(), |_| Err(anyhow!("offline"))).unwrap().is_none());
         let other_session = SecretKey::generate();
         let proof = crate::ident::issue(&SecretKey::generate(), other_session.public());
         for reply in ["err\tdenied".to_owned(), "ok\t\t\t\t\t0".to_owned(), format!("ok\t{proof}\t\t\t\t0")] {
-            assert!(discover_node_link(&mut args, |_| Ok(reply)).is_err());
+            assert!(discover_node_link(&mut args, &ViewerTrace::default(), |_| Ok(reply)).is_err());
         }
-        assert!(discover_node_link(&mut args, |request| {
+        assert!(discover_node_link(&mut args, &ViewerTrace::default(), |request| {
             let session = request.rsplit('\t').next().unwrap().parse()?;
             Ok(format!("ok\t{}\tbad-plan", crate::ident::issue(&other_session, session)))
         }).is_err());
@@ -1495,7 +1670,7 @@ mod tests {
         options.extend_from_slice(flags);
         let args = viewer_args(&options);
         let source = if args.proof_stdin { DialPlanSource::Node } else { DialPlanSource::Static };
-        Link::new(&args, EndpointProvider::Session(SecretKey::from_bytes(&[7; 32])), "proof".into(), source).unwrap()
+        Link::new(&args, EndpointProvider::Session(SecretKey::from_bytes(&[7; 32])), "proof".into(), source, &ViewerTrace::default()).unwrap()
     }
 
     #[test]
@@ -1506,7 +1681,7 @@ mod tests {
         let new = SocketAddr::new(old.ip(), 2222);
         let second = SocketAddr::new(old.ip(), 3333);
         let new_lan = SocketAddr::new(lan.ip(), 2222);
-        link.merge_dial(parse_dial_reply(&format!("ok\t{new},{second},{new_lan}\t\t\t0")).unwrap());
+        link.merge_dial(parse_dial_reply(&format!("ok\t{new},{second},{new_lan}\t\t\t0")).unwrap(), &ViewerTrace::default());
         assert_eq!(link.addrs, [new, second, new_lan, lan, old, other]);
         prune_replaced_wan(&mut link.addrs, &tried);
         assert_eq!(link.addrs, [new, second, new_lan, lan, other]);
@@ -1573,11 +1748,11 @@ mod tests {
         let new: SocketAddr = "127.0.0.1:4005".parse().unwrap();
         link.addrs.push(old);
         let plan = parse_dial_reply(&format!("ok\t{},{new}\t\t\t0", ordinary[0])).unwrap();
-        link.merge_dial(plan);
+        link.merge_dial(plan, &ViewerTrace::default());
         let mut want = ordinary.clone();
         want.push(new);
         assert_eq!(link.addrs, want);
-        link.merge_dial(parse_dial_reply("ok\t\t\t\t0").unwrap());
+        link.merge_dial(parse_dial_reply("ok\t\t\t\t0").unwrap(), &ViewerTrace::default());
         assert_eq!(link.addrs, ordinary);
     }
 
@@ -1616,7 +1791,7 @@ mod tests {
             no_public: true,
             plan_source: DialPlanSource::Node,
         };
-        link.merge_dial(plan.clone());
+        link.merge_dial(plan.clone(), &ViewerTrace::default());
         assert!(!link.relays.public, "--no-public must never be re-enabled");
         assert!(link.via.iter().all(|u| net::public_index(u).is_none()));
         assert_eq!(link.addrs, vec![a_new, a_vpn, a_old], "fresh addrs come first");
@@ -1627,7 +1802,7 @@ mod tests {
         let snapshot_relays = link.relays.clone();
         let snapshot_addrs = link.addrs.clone();
         let snapshot_via = link.via.clone();
-        link.merge_dial(plan.clone());
+        link.merge_dial(plan.clone(), &ViewerTrace::default());
         assert_eq!(link.relays, snapshot_relays);
         assert_eq!(link.addrs, snapshot_addrs);
         assert_eq!(link.via, snapshot_via);
@@ -1643,7 +1818,7 @@ mod tests {
             no_public: false,
             plan_source: DialPlanSource::Node,
         };
-        link_ro.merge_dial(plan);
+        link_ro.merge_dial(plan, &ViewerTrace::default());
         let t_primary = link_ro.dial_target_with_primary(true, &[r2.clone()]);
         assert_eq!(t_primary.ip_addrs().count(), 0, "relay_only excludes direct IPs");
         let relays_primary: Vec<RelayUrl> = t_primary.relay_urls().cloned().collect();
@@ -1656,20 +1831,20 @@ mod tests {
         // 3) Empty refreshed addrs during host restart keeps existing addrs as fallback.
         let before_addrs = link_ro.addrs.clone();
         let empty_addrs = parse_dial_reply(&format!("ok\t\t{r1}\t\t0")).unwrap();
-        link_ro.merge_dial(empty_addrs);
+        link_ro.merge_dial(empty_addrs, &ViewerTrace::default());
         assert_eq!(link_ro.addrs, before_addrs);
         assert!(!link_ro.relays.public);
         assert!(link_ro.relays.own.is_empty(), "deleted own relay must not survive");
         assert_eq!(link_ro.via, vec![r1.clone()]);
 
         let public_only = parse_dial_reply(&format!("ok\t\t{pub_relay}\t\t1")).unwrap();
-        link_ro.merge_dial(public_only);
+        link_ro.merge_dial(public_only, &ViewerTrace::default());
         assert_eq!(link_ro.via, [pub_relay]);
         assert_eq!(link_ro.endpoint_relays(false).map().unwrap().len(), net::public_relays().len());
         assert!(link_ro.endpoint_relays(true).map().is_none());
 
         let lan_only = parse_dial_reply("ok\t192.168.1.5:2222\t\t\t0").unwrap();
-        link_ro.merge_dial(lan_only);
+        link_ro.merge_dial(lan_only, &ViewerTrace::default());
         assert!(link_ro.via.is_empty() && link_ro.relays.theirs.is_empty());
         assert!(link_ro.endpoint_relays(false).map().is_none());
     }

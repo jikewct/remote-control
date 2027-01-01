@@ -244,7 +244,7 @@ impl EmbeddedView {
             let reply = request(&format!("dial\t{}", args.id)).inspect_err(|e| trace.failure("node_request", e))?;
             let plan = parse_dial_reply(&reply).ok_or_else(|| anyhow!("local node did not return a route"))
                 .inspect_err(|e| trace.failure("dial_plan", e))?;
-            trace.record(|| tracing::info!(target: "node", elapsed_ms = started.elapsed().as_millis(), "Received connection plan from local node"));
+            plan.log_received(&trace, "runtime_ipc", "initial", started.elapsed());
             args.apply_dial_plan(plan);
             // 保存回调供后续刷新候选和分屏使用。独立查看器仍会创建自己的 Tokio 运行时。
             crate::embedded::set_viewer(key, request)?;
@@ -1050,9 +1050,11 @@ fn detach_in(display: &str, label: &str, private_grant: Option<&str>, cancelled:
         args.push("--view-only".into());
     }
     // 有签发者时，为新的分屏会话重新申请证明，不能复用主窗口的会话私钥。
+    let plan_started = Instant::now();
     let signed = spec.lobby_issuer.map(|issuer| lobby_popout(spec.clone(), issuer)).transpose()?;
     let (addr, via, relay, no_public) = match &signed {
         Some((plan, _, _)) => {
+            plan.log_received(&session_trace(), "local_node", "popout", plan_started.elapsed());
             args.push("--proof-stdin".into());
             (&plan.addrs, &plan.via, &plan.own, spec.no_public || !plan.public)
         }

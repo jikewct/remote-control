@@ -2852,7 +2852,7 @@ fn session_in_process(sh: &Arc<Sh>, id: EndpointId, name: &str, device_code: Opt
     // 使用大厅已有运行时同步等待计划，避免为每个 Windows 窗口再启动一套工作线程。
     let started = Instant::now();
     let plan = sh.rt.block_on(source.plan(id)).inspect_err(|e| trace.failure("dial_plan", e))?;
-    trace.record(|| tracing::info!(target: "node", elapsed_ms = started.elapsed().as_millis(), "Received connection plan from lobby"));
+    plan.log_received(&trace, "lobby", "initial", started.elapsed());
     let mut view = if sh.view_args.is_empty() {
         crate::view::ViewArgs::from_lobby(
             id,
