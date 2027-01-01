@@ -130,6 +130,7 @@ enum VdispPreset {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MoreView {
     Main,
+    Log,
     Privacy,
     Guide,
     MacKeys,
@@ -1082,6 +1083,7 @@ impl ToolbarUi {
             Popup::More => match self.more_view {
                 MoreView::Main => if host_mac && window::input() && !window::detached() { 320.0 } else { 276.0 },
                 MoreView::Privacy => 388.0,
+                MoreView::Log => 244.0,
                 MoreView::Guide => 368.0,
                 MoreView::MacKeys => 340.0,
                 MoreView::Unlock => 320.0,
@@ -2108,6 +2110,24 @@ impl ToolbarUi {
                 self.popup_more_privacy(ui, pal, on_glass);
                 return;
             }
+            MoreView::Log => {
+                if sub_header(ui, tr("日志", "Log"), pal, on_glass) {
+                    self.more_view = MoreView::Main;
+                    return;
+                }
+                ui.add_space(6.0);
+                for (label, action) in [
+                    (tr("打开", "Open"), crate::view::open_session_log as fn()),
+                    (tr("复制路径", "Copy path"), crate::view::copy_session_log_path),
+                ] {
+                    if menu_row(ui, ActionIcon::Guide, pal.text2, label, None, pal.text3, false, pal, on_glass).clicked() {
+                        action();
+                        self.set_popup(None);
+                        return;
+                    }
+                }
+                return;
+            }
             MoreView::Guide => {
                 self.popup_more_guide(ui, pal, on_glass);
                 return;
@@ -2311,6 +2331,12 @@ impl ToolbarUi {
                 self.set_popup(None);
             }
 
+            if crate::view::has_session_log() && menu_row(
+                ui, ActionIcon::Guide, pal.text2, tr("日志", "Log"), None, pal.text3, true, pal, on_glass,
+            ).clicked() {
+                self.more_view = MoreView::Log;
+            }
+
             if menu_row(
                 ui,
                 ActionIcon::Guide,
@@ -2452,6 +2478,12 @@ impl ToolbarUi {
         {
             crate::term::open_for_session();
             self.set_popup(None);
+        }
+
+        if crate::view::has_session_log() && menu_row(
+            ui, ActionIcon::Guide, pal.text2, tr("日志", "Log"), None, pal.text3, true, pal, on_glass,
+        ).clicked() {
+            self.more_view = MoreView::Log;
         }
 
         if menu_row(

@@ -182,6 +182,7 @@ pub(super) fn spawn_ctrl_read(
         tx
     });
     let task = rt.spawn(crate::session_log::task(async move {
+        sh.trace.record(|| tracing::trace!(target: "task", "Control reader started"));
         let mut missing_pin = None;
         while let Ok(m) = read_msg(&mut recv).await {
             *sh.last_heard.lock().unwrap() = Instant::now();
@@ -209,6 +210,8 @@ pub(super) fn spawn_ctrl_read(
                         s.max_kbps as f64 / 1000.0,
                         if s.yuv444 { "4:4:4" } else if s.can444 { "4:2:0 (4:4:4 on offer)" } else { "4:2:0" }
                     );
+                    sh.trace.record(|| tracing::debug!(target: "stream", source = "host", width, height, fps_limit = s.fps,
+                        max_kbps = s.max_kbps, yuv444 = s.yuv444, can444 = s.can444, encoder = encoder.as_str(), "Host stream parameters updated"));
                     crate::quality::set_streaming((width as u32, height as u32), s);
                     let _ = info_tx.send((width as u32, height as u32, encoder));
                 }
@@ -216,12 +219,14 @@ pub(super) fn spawn_ctrl_read(
                     *sh.host.lock().unwrap() = Some(s);
                 }
                 Msg::Waiting => {
+                    sh.trace.record(|| tracing::info!(target: "session", "Waiting for host approval"));
                     sh.waiting.store(true, Ordering::SeqCst);
                     sh.startup.saw_waiting.store(true, Ordering::Relaxed);
                     log!("the host asks its user");
                     status("waiting");
                 }
                 Msg::Paused { on } => {
+                    sh.trace.record(|| tracing::info!(target: "session", paused = on, "Host pause state changed"));
                     if on {
                         sh.startup.saw_paused.store(true, Ordering::Relaxed);
                     }
@@ -261,6 +266,7 @@ pub(super) fn spawn_ctrl_read(
                     // before changing the menu, saving preferences, or closing a pop-out.
                     // A Mac's privacy screen covers its real displays, so its list stays real.
                     if !crate::monitors::roster_allowed(window::privacy_physical(), &list) { continue; }
+                    sh.trace.record(|| tracing::debug!(target: "display", count = list.len(), current, "Host displays updated"));
                     let names: Vec<String> = list
                         .iter()
                         .map(|m| format!("{} {}x{} at ({}, {})", m.name, m.width, m.height, m.x, m.y))
@@ -332,6 +338,7 @@ pub(super) fn spawn_ctrl_read(
                     }
                 }
                 Msg::DesktopResolutionResult { width, height, error } => {
+                    sh.trace.record(|| if error.is_empty() { tracing::info!(target: "display", width, height, "Desktop resolution applied") } else { tracing::warn!(target: "display", width, height, "Desktop resolution change failed") });
                     if error.is_empty() {
                         log!("desktop resolution applied: {width}x{height}");
                     } else {
@@ -413,6 +420,7 @@ pub(super) fn spawn_watchdog(
             if conn.close_reason().is_some() || sh.quit.load(Ordering::Relaxed) { break; }
             let quiet = sh.last_heard.lock().unwrap().elapsed();
             if quiet >= HOST_SILENT {
+                sh.trace.record(|| tracing::warn!(target: "performance", quiet_ms = quiet.as_millis(), "Host silent"));
                 log!("nothing from the host for {:.1} s: closing", quiet.as_secs_f64());
                 sh.silent.store(true, Ordering::SeqCst);
                 conn.close(0u32.into(), b"host silent");
@@ -422,6 +430,7 @@ pub(super) fn spawn_watchdog(
             // This watchdog starts only after admission; Waiting can precede a late Info.
             let paused = sh.paused.load(Ordering::SeqCst) || local().picture_epoch.load(Ordering::Acquire) & 1 != 0;
             if first.deadline(paused, sh.hint.load(Ordering::SeqCst), now).is_some_and(|due| now >= due) {
+                sh.trace.record(|| tracing::warn!(target: "performance", "First video frame timed out"));
                 let why = tr("已连接，但 10 秒内未收到完整视频帧", "Connected, but no complete video frame arrived in 10s");
                 conn.close(0u32.into(), b"no first video frame");
                 closed_status(why.to_owned());

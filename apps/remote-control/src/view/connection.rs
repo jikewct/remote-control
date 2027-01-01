@@ -1,3 +1,4 @@
+// 阅读顺序：入口准备 ViewerEnvironment → 并行首拨和本地初始化 → run_core → run_connected。
 use super::session::run_connected;
 use super::*;
 
@@ -5,8 +6,10 @@ use super::*;
 fn session_key(a: &ViewArgs) -> Result<(SecretKey, String)> {
     // Stdin::lines locks stdin immediately. A managed viewer reserves that lock
     // for parent EOF, so only acquire it when a grant or proof is actually read.
+    // 延迟获取标准输入锁，让托管进程在无需读取凭据时仍能通过 EOF 感知父进程退出。
     let mut lines = std::iter::once_with(|| std::io::stdin().lines()).flatten();
     if a.private_display {
+        // 私有分屏的授权排在会话密钥之前。先核对格式，再保存在当前窗口，留给桌面握手。
         let grant = lines.next().transpose()?.ok_or_else(|| anyhow!("missing private display grant"))?;
         if grant.parse::<EndpointId>().is_err() {
             bail!("invalid private display grant");
@@ -14,12 +17,14 @@ fn session_key(a: &ViewArgs) -> Result<(SecretKey, String)> {
         *local().child_grant.lock().unwrap() = Some(grant);
     }
     if a.proof_stdin {
+        // 父进程依次写入十六进制会话密钥和签名证明。不要把这两行放进命令行或调试日志。
         let mut next = || lines.next().transpose().ok().flatten().unwrap_or_default();
         let (hex, proof) = (next(), next());
         let bytes: Vec<u8> = (0..hex.trim().len() / 2).filter_map(|i| u8::from_str_radix(hex.trim().get(i * 2..i * 2 + 2)?, 16).ok()).collect();
         let arr: [u8; 32] = bytes.try_into().map_err(|_| anyhow!("--proof-stdin: bad session key"))?;
         return Ok((SecretKey::from_bytes(&arr), proof.trim().to_string()));
     }
+    // 没有父进程提供的证明时，用设备身份签发临时公钥。网络端点使用临时私钥。
     let device = net::load_key(&a.key.clone().unwrap_or_else(net::default_key_path))?;
     let session = SecretKey::generate();
     let proof = crate::ident::issue(&device, session.public());
@@ -37,6 +42,7 @@ pub(crate) struct DialPlan {
 
 impl DialPlan {
     pub(crate) fn from_node(body: &str) -> Result<Self> {
+        // 这里接收去掉状态前缀的正文。保留空列，最多切成五段，末尾可选名称不参与线路选择。
         let mut fields = body.splitn(5, '\t');
         let addrs = fields
             .next()
@@ -45,6 +51,7 @@ impl DialPlan {
             .filter(|s| !s.is_empty())
             .map(str::parse)
             .collect::<Result<_, _>>()?;
+        // via 指向对端可达的中转；own 描述本端可使用的中转。不能把两列互换。
         let via = fields
             .next()
             .ok_or_else(|| anyhow!("missing relay routes"))?
@@ -87,11 +94,13 @@ impl DialPlan {
 }
 
 pub(crate) fn primary_snapshot(key: &std::path::Path) -> Result<Vec<RelayUrl>> {
+    // 以当前设备密钥定位配置，取本次连接使用的首选中转快照。
     let settings = crate::store::Settings::load_read_only(&crate::store::settings_path(key))?;
     Ok(if settings.primary { settings.relays.into_iter().next().unwrap_or_default() } else { Vec::new() })
 }
 
 pub(super) fn parse_dial_reply(reply: &str) -> Option<DialPlan> {
+    // 普通 dial 要求成功前缀；dial-proof 还需先由大厅代码验证签名及其对应的会话公钥。
     DialPlan::from_node(reply.strip_prefix("ok\t")?).ok()
 }
 
@@ -110,6 +119,7 @@ enum EndpointProvider {
     Shared { source: crate::lobby::ViewerSource, confirmed: bool },
 }
 
+// Link 随拨号结果交给恢复流程。它保留策略和凭据来源，端点的释放责任单独由租约记录。
 pub(super) struct Link {
     id: EndpointId,
     provider: EndpointProvider,
@@ -128,6 +138,7 @@ impl Link {
     }
 
     fn new(a: &ViewArgs, provider: EndpointProvider, proof: String, plan_source: DialPlanSource) -> Result<Link> {
+        // 先复制参数，过滤公共中转时不改动 ViewArgs，分离窗口仍能读取原始选项。
         let mut own = a.relay.clone();
         let mut theirs = a.via.clone();
         if a.no_public {
@@ -142,7 +153,9 @@ impl Link {
                 via = net::public_relays();
             }
         }
+        // 保存证明供端点和 Hello 使用。共享端点实际分配后会用对应的证明覆盖这里的初值。
         let relays = net::Relays { own, public: !a.no_public, theirs, token: Some(proof), keep: false };
+        // 独立端点从本地配置取首选中转，进程内大厅则直接提供同一节点的配置快照。
         let primary = match &provider {
             EndpointProvider::Session(_) => primary_snapshot(&a.key.clone().unwrap_or_else(net::default_key_path))?,
             #[cfg(windows)]
@@ -198,6 +211,7 @@ impl Link {
     /// none (e.g. during a host restart). Callers replace the endpoint rather
     /// than editing its live relay map.
     fn merge_dial(&mut self, plan: DialPlan) {
+        // 节点能收紧公共中转策略，但不能放宽用户在启动时明确禁止的选项。
         let allow_public = plan.public && !self.no_public;
         self.relays.public = allow_public;
 
@@ -210,6 +224,7 @@ impl Link {
         let (ephemeral, ordinary) = (Vec::<SocketAddr>::new(), plan.addrs);
         if !ordinary.is_empty() {
             let max_addrs = 8usize.max(ordinary.len());
+            // 先按节点返回顺序加入新地址，再用旧候选补足；本轮给出的新地址不能因上限被截断。
             let mut merged = Vec::with_capacity(ordinary.len() + self.addrs.len());
             for a in ordinary {
                 if !merged.contains(&a) {
@@ -267,9 +282,11 @@ impl Link {
     /// always finds the direct paths and one without never does, so another
     /// 线路 is another endpoint.
     async fn open(&mut self, relay_only: bool) -> Result<crate::lobby::OutboundEndpoint> {
+        // 按本次线路模式计算绑定策略。切线可能改变是否启用直连，需要重新申请端点。
         let policy = self.endpoint_relays(relay_only);
         match &self.provider {
             EndpointProvider::Session(secret) => {
+                // 独立进程持有自己的会话密钥，关闭时必须负责回收该端点。
                 let endpoint = net::viewer_endpoint(secret.clone(), &policy, !relay_only, Some(self.primary.clone())).await?;
                 Ok(crate::lobby::OutboundEndpoint { endpoint, proof: self.proof(), borrowed: false, reused: false })
             }
@@ -299,8 +316,10 @@ impl Link {
 pub(super) const RELAY_TRY: Duration = Duration::from_secs(10);
 
 async fn dial_link(ep: &Endpoint, link: &mut Link, relay_only: bool, limit: Duration) -> (net::DialResult, net::DialFunnel) {
+    // 候选地址和中转由同一份 Link 生成。返回值同时包含连接结果和本次各阶段的计时。
     let (addrs, relays) = link.dial_parts(relay_only);
     let outcome = net::connect_with_fallback(ep, link.id, &addrs, &relays, &[], crate::proto::ALPN, limit, || None).await;
+    // 遇到失效地址只清理本次查看器的候选，避免覆盖节点并发学到的新地址。
     if outcome.poisoned_addrs {
         // This viewer has its own UDP socket. The node's id-only clear would
         // discard addresses learned by a newer Meet while our dial was in flight.
@@ -313,6 +332,7 @@ async fn dial_link(ep: &Endpoint, link: &mut Link, relay_only: bool, limit: Dura
 // 初次查询、重连刷新、直连上报和分屏授权统一使用当前窗口的节点。
 // 嵌入式回调和进程内节点都不可用时，再通过本机 IPC 请求。
 pub(super) fn request_local_node(request: &str, wait: Duration) -> Result<String> {
+    // 嵌入回调一旦接管请求，其错误也原样返回，避免误向其他身份的本机节点重发。
     #[cfg(feature = "embedded")]
     if let Some(reply) = crate::embedded::viewer_reply(request) {
         return reply;
@@ -321,11 +341,13 @@ pub(super) fn request_local_node(request: &str, wait: Duration) -> Result<String
     if let Some(source) = local().node.get() {
         return source.local_reply(request);
     }
+    // 独立 CLI 最后走系统 IPC；调用者分别控制启动查询和运行期查询的等待时间。
     crate::node::call_here_with_wait(request, wait)
 }
 
 // 管道请求会阻塞。运行中的会话在阻塞线程池中查询，避免占用控制流和媒体读取线程。
 async fn local_node_reply(req: String) -> Option<String> {
+    // 外层超时限制异步调用者的等待时间。已经开始的阻塞调用仍由自身的 IPC 超时结束。
     tokio::time::timeout(
         Duration::from_millis(500),
         tokio::task::spawn_blocking(crate::session_log::worker(move || request_local_node(&req, Duration::from_millis(250)))),
@@ -338,6 +360,7 @@ async fn local_node_reply(req: String) -> Option<String> {
 
 /// Read fresh candidates without changing the current endpoint's relay or pin map.
 async fn refresh_link_from_node(link: &mut Link) -> Result<bool> {
+    // 静态配置没有可查询的计划，直接返回未变更，让调用者沿用原端点。
     if !link.uses_node() {
         return Ok(false);
     }
@@ -354,6 +377,7 @@ async fn refresh_link_from_node(link: &mut Link) -> Result<bool> {
             parse_dial_reply(&raw).ok_or_else(|| anyhow!("invalid refreshed dial plan"))?
         }
     };
+    // 先合并地址再比较中转配置。返回 false 也可能已经获得新的直连地址。
     let before = link.relays.clone();
     link.merge_dial(plan);
     Ok(before != link.relays)
@@ -383,12 +407,14 @@ pub(super) fn run_lobby_viewer(args: &ViewArgs, launch: LobbyLaunch, trace: View
     // 大厅已查过线路。仅在计划和实际使用的策略一致时才允许复用预热端点。
     let source = launch.source.clone();
     let plan = &launch.plan;
+    // 节点确认原计划后还要复核实际生效的中转策略，避免把受 CLI 限制的窗口接到错误的共享端点。
     let provider = EndpointProvider::Shared { source: source.clone(), confirmed: source.confirms(plan) };
     let mut link = Link::new(args, provider, String::new(), DialPlanSource::Node)?;
     if let EndpointProvider::Shared { confirmed, .. } = &mut link.provider {
         *confirmed &= plan.own == link.relays.own && plan.via == link.via && plan.public == link.relays.public;
-        trace.record(|| tracing::info!(target: "runtime", plan_confirmed = *confirmed, "Using lobby runtime and connection plan"));
+        trace.record(|| tracing::info!(target: "runtime", owner = "lobby", plan_confirmed = *confirmed, "Using lobby runtime and connection plan"));
     }
+    // 运行时由大厅持有。保留点击时间，使首帧总耗时包含大厅查询和窗口准备。
     let environment = ViewerEnvironment {
         trace,
         runtime: source.runtime(),
@@ -415,9 +441,11 @@ fn needs_node_discovery(args: &ViewArgs) -> bool {
 // 使用与大厅相同的 dial-proof 请求。私钥只留在本进程，本机节点仅签发临时公钥并返回线路。
 // 返回 None 表示没有可用的 IPC 服务，此时才允许回到本地密钥和静态配置。
 fn discover_node_link(args: &mut ViewArgs, request: impl FnOnce(&str) -> Result<String>) -> Result<Option<(Link, EndpointId)>> {
+    // 手动指定线路、独立模式或父进程已给凭据时不再查找节点。
     if !needs_node_discovery(args) {
         return Ok(None);
     }
+    // 只把临时公钥送往节点。请求失败和成功返回后校验失败采用不同处理方式。
     let secret = SecretKey::generate();
     let reply = match request(&format!("dial-proof\t{}\t{}", args.id, secret.public())) {
         Ok(reply) => reply,
@@ -428,12 +456,16 @@ fn discover_node_link(args: &mut ViewArgs, request: impl FnOnce(&str) -> Result<
     // 不能把拒绝、损坏的计划或签给别的会话的证明当成节点离线。
     let body = reply.strip_prefix("ok\t").ok_or_else(|| anyhow!("local node did not issue a dial plan"))?;
     let (proof, plan, issuer) = crate::lobby::dial_proof_reply(body, secret.public())?;
+    // 只有通过校验的候选才合入启动参数，分屏再用签发者身份验证后续证明。
     args.apply_dial_plan(DialPlan::from_node(plan)?);
     let link = Link::new(args, EndpointProvider::Session(secret), proof.to_owned(), DialPlanSource::Node)?;
     Ok(Some((link, issuer)))
 }
 
 fn prepare_process_link(args: &mut ViewArgs, trace: &ViewerTrace) -> Result<(Link, Option<EndpointId>)> {
+    // 计划来源和凭据来源分开判断。例如嵌入入口已有节点计划，但仍由本机设备签发证明。
+    trace.record(|| tracing::trace!(target: "node", stdin_proof = args.proof_stdin, explicit_key = args.key.is_some(),
+        discover = needs_node_discovery(args), "Selecting credential source"));
     let supplied_plan = args.proof_stdin;
     #[cfg(feature = "embedded")]
     let supplied_plan = supplied_plan || crate::embedded::viewer_key().is_some();
@@ -448,24 +480,30 @@ fn prepare_process_link(args: &mut ViewArgs, trace: &ViewerTrace) -> Result<(Lin
     }
     // 分离窗口还可能从标准输入取得私有授权，必须先读授权再读会话凭据。
     let (secret, proof) = session_key(args)?;
+    // 主窗口记住签发者以备派生分屏；分屏本身不再继续派生窗口。
     let issuer = if args.proof_stdin && args.display.is_none() {
         anyhow::ensure!(!proof.is_empty(), "missing lobby session proof");
         Some(crate::ident::identify(secret.public(), &proof)?)
     } else {
         None
     };
+    // 保留计划来源供首拨失败和断线恢复使用，不能仅凭是否带 --key 推断。
     let plan_source = if supplied_plan { DialPlanSource::Node } else { DialPlanSource::Static };
     Ok((Link::new(args, EndpointProvider::Session(secret), proof, plan_source)?, issuer))
 }
 
 pub(super) fn run_process_viewer(mut args: ViewArgs, trace: ViewerTrace) -> Result<()> {
+    // 独立入口的首帧计时从这里开始，不含上层设备码解析和嵌入入口预取计划的时间。
     let started_at = Instant::now();
+    // 同步入口拥有运行时，直到 prepare_and_run_viewer 返回才释放，后台拨号和会话共用它。
+    trace.record(|| tracing::debug!(target: "runtime", owner = "viewer", worker_threads = 2, "Creating viewer runtime"));
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()
         .inspect_err(|e| trace.record(|| tracing::error!(target: "runtime", kind = ?e.kind(), "Failed to create runtime")))?;
     trace.record(|| tracing::info!(target: "runtime", workers = 2, elapsed_ms = started_at.elapsed().as_millis(), "Standalone runtime initialized"));
     let preparing = Instant::now();
     let (link, issuer) = prepare_process_link(&mut args, &trace).inspect_err(|e| trace.failure("credentials_or_plan", e))?;
     trace.record(|| tracing::info!(target: "node", plan = ?link.plan_source, elapsed_ms = preparing.elapsed().as_millis(), "Session credentials and routes ready"));
+    // 把借用范围限定在下面的同步调用中，Windows 独立窗口无需大厅注册回调。
     let environment = ViewerEnvironment {
         trace,
         runtime: &runtime,
@@ -499,6 +537,7 @@ pub(super) struct ViewerPresentation {
     pub title: String,
 }
 
+// 汇入 run_core 的是一组已开始准备的资源，解码能力仍可能在后台探测。
 struct ViewerResources {
     trace: ViewerTrace,
     started_at: Instant,
@@ -525,6 +564,7 @@ impl PreparedDisplay {
         }
         #[cfg(not(windows))]
         {
+            // 只统计到达同步点之后仍需等待的时间，线程此前与网络并行的耗时不重复计算。
             let wait_at = Instant::now();
             let waiting = !self.decoder.is_finished();
             let caps = self.decoder.join().unwrap_or_else(|_| Err(anyhow!("HEVC probe panicked")));
@@ -542,24 +582,34 @@ fn prepare_and_run_viewer(args: &ViewArgs, environment: ViewerEnvironment<'_>) -
     let started_at = environment.started_at;
     let trace = environment.trace;
     trace.record(|| tracing::debug!(target: "session", view_only = args.view_only, detached = args.display.is_some(), "Preparing input queue and display resources"));
+    // 先把 Link 移入任务。后续只能从任务结果取得带有最新候选和凭据的 Link。
     let dial = start_initial_dial(runtime, args, environment.link, trace.clone());
     let title = args.name.clone().unwrap_or_else(|| args.id.fmt_short().to_string());
     #[cfg(windows)]
     let quality = crate::quality::QualitySession::new(&args.id.to_string(), args.fps, args.mbps);
     #[cfg(not(windows))]
     let quality = crate::quality::current();
+    // 窗口与写任务共用这个时间原点，握手完成后仍可判断早期输入的年龄。
+    // 窗口与后台配置同步线程共用同一 QualitySession，不依赖线程当前绑定的设备。
+    let _ = quality.trace.set(trace.clone());
+    trace.record(|| tracing::debug!(target: "session", standalone = args.standalone, relay_only = args.relay_only,
+        no_public = args.no_public, private_display = args.private_display, fps = ?args.fps, mbps = ?args.mbps,
+        "Viewer options"));
     let epoch = Instant::now();
     let (sender, receiver) = mpsc::unbounded_channel();
     let control = CtrlTx::with_scroll(sender, epoch, quality.invert_scroll_flag());
+    // Windows 窗口先持有发送端，唯一的接收端随 ViewerInput 交给控制写任务。
     #[cfg(windows)]
     let window_control = control.clone();
     let input = ViewerInput { control, receiver, epoch };
 
     // 以下操作都要在对应窗口的上下文中执行，确保配置、日志和派生任务归属同一会话。
     let run = |presentation: ViewerPresentation| {
+        // 在窗口上下文内设置终端目标，确保多窗口操作落到正确设备。
         crate::term::set_session(args.id, &title);
         emit_event(ViewEvent::Connecting);
         configure_viewer_window(args, environment.issuer).inspect_err(|e| trace.failure("window_config", e))?;
+        // 先应用父窗口和分屏约束，再计算首次 Hello 的显示配置。
         let settings = prepare_initial_display_settings(args);
         let display = PreparedDisplay {
             presentation,
@@ -569,14 +619,17 @@ fn prepare_and_run_viewer(args: &ViewArgs, environment: ViewerEnvironment<'_>) -
                 render::hevc_caps()
             })),
         };
+        // 此时网络任务可能已完成，也可能仍在绑定。统一在 run_core 中等待，避免分平台重复拨号。
         trace.record(|| tracing::info!(target: "window", window_thread = cfg!(windows), "Input queue ready, decoder probe started"));
         run_core(args, dial, ViewerResources { trace: trace.clone(), started_at, settings, input, display })
     };
     #[cfg(windows)]
     {
+        // Windows 先建立窗口上下文，再由其中的回调进入共同流程。
         run_with_viewer_window(args, environment.launch, &title, quality, window_control, &trace, run)
     }
     #[cfg(not(windows))]
+    // 其他平台此时只传标题，收到画面参数后才在主线程创建窗口。
     run(ViewerPresentation { title: title.clone() })
 }
 
@@ -590,15 +643,18 @@ fn run_with_viewer_window(
     trace: &ViewerTrace,
     run: impl FnOnce(ViewerPresentation) -> Result<()>,
 ) -> Result<()> {
+    // 远端尺寸尚未返回，先以零尺寸初始化输入状态；只读窗口不开放控制。
     let state = WindowState::new(control, (0, 0), !args.view_only, args.hook_test);
     let key = args.key.clone().unwrap_or_else(net::default_key_path);
     // 大厅窗口彼此隔离。独立进程沿用父进程退出监听器所操作的默认窗口。
     let instance = if launch.is_some() { window::new_instance() } else { window::current_instance() };
     let audio = crate::audio::config::AudioSession::new(&args.id.to_string());
+    // 960×540 是启动占位尺寸。初始化回调在该窗口实例中绑定快捷键和父子关系。
     let viewer = window::create_instance(instance, state.clone(), quality, audio, title, (960, 540), false, || {
         window::init_hotkeys(&key);
         bind_window_display(args);
         if let Some(launch) = &launch {
+            // 把节点访问和状态上报绑定到当前窗口，避免并发会话共用错误的回调。
             let _ = local().node.set(launch.source.clone());
             let _ = local().report.set(launch.report.clone());
         }
@@ -612,6 +668,7 @@ fn run_with_viewer_window(
     }
     let _guard = CloseWindow(viewer.clone());
     let gpu_cache = if let Some(launch) = launch {
+        // 等待建窗期间用户可能已经取消。注册被拒时正常返回，未消费的首拨由 Drop 撤销。
         if !(launch.register)(viewer.clone()) {
             trace.record(|| tracing::info!(target: "window", "Lobby cancelled window registration, stopping connection"));
             return Ok(());
@@ -620,6 +677,7 @@ fn run_with_viewer_window(
     } else {
         None
     };
+    // 在同一实例中启动渲染线程并执行后续流程，保证读取的画质、音频和窗口状态一致。
     viewer.with(|| {
         let renderer = super::decode::PreparedRenderer::start(viewer.clone(), args.hevc_caps, gpu_cache)
             .inspect_err(|e| trace.failure("renderer_start", e))?;
@@ -629,14 +687,21 @@ fn run_with_viewer_window(
 
 // 连接核心只消费已启动的首拨和窗口资源。所有入口共用重试、Hello、会话运行及释放顺序。
 fn run_core(args: &ViewArgs, dial: InitialDialTask<'_>, resources: ViewerResources) -> Result<()> {
+    // 沿用启动首拨的运行时，避免在连接阶段创建第二套线程池。
     let runtime = dial.runtime;
+    // 资源包将移入会话，保留日志句柄用于会话返回后的租约清理。
     let trace = resources.trace.clone();
+    // 此处处理关窗取消、任务或端点准备错误。网络超时在 attempt.outcome 中，交给后续逻辑决定是否重试。
     let (mut lease, attempt) = dial.wait().inspect_err(|e| trace.failure("initial_dial_task", e))?;
     // 先保存结果，保证恢复拨号、握手或会话失败时也能释放自建端点。借用的端点留给其他窗口。
+    // 同步调用覆盖整个窗口生命周期。此处若直接使用问号返回，失败路径会跳过下面的显式清理。
     let result = finish_dial_and_run_session(runtime, args, &mut lease, attempt, resources);
+    // 单独计量关闭端点的耗时，避免把用户使用远程桌面的时间算进清理阶段。
     let cleanup = Instant::now();
+    // 租约只关闭自建端点。重连时可能已换端点，最终活动端点另由 shutdown_session 处理。
     runtime.block_on(lease.close_owned());
     trace.record(|| tracing::info!(target: "shutdown", borrowed = lease.borrowed, elapsed_ms = cleanup.elapsed().as_millis(), "Endpoint lease cleanup complete"));
+    // 向上层保留原始会话结果，供 CLI 输出状态或由大厅上报。
     result
 }
 
@@ -663,6 +728,7 @@ fn configure_viewer_window(args: &ViewArgs, issuer: Option<EndpointId>) -> Resul
             #[cfg(windows)]
             caps: Default::default(),
             device: args.id.to_string(),
+            viewer_log: args.viewer_log,
             device_code: args.device_code.clone(),
             key: args.key.clone().unwrap_or_else(net::default_key_path),
             // 保留直连地址、对端和本端中转列表，以及禁用公共中转、强制中转等限制。
@@ -697,7 +763,7 @@ fn prepare_initial_display_settings(args: &ViewArgs) -> InitialDisplaySettings {
     }
     // 主窗口和分离窗口都监听同一设备的配置变化，避免各窗口独立维护画质。
     crate::quality::follow_shared(id.clone());
-    // 拨号前先准备首次 Hello 的画质和显示配置。只有主窗口负责恢复设备的虚拟屏幕列表。
+    // 首拨在后台进行时准备首次 Hello 的画质和显示配置。只有主窗口负责恢复设备的虚拟屏幕列表。
     let primary = args.display.is_none();
     let quality = crate::quality::choice().quality(crate::quality::screen());
     // 最后一个参数 rejoin 为 false，表示首次加入。若窗口已固定屏幕，优先使用该屏幕。
@@ -732,6 +798,7 @@ impl InitialDialTask<'_> {
     fn wait(mut self) -> InitialDialResult {
         // while_open 返回取消错误时保留 cancel。任务已返回时必须先解除清理，避免重复等待。
         let result = self.runtime.block_on(while_open(None, &mut self.task))?;
+        // 任务已经被等待过，取走取消发送端让析构函数跳过二次等待，包括任务返回错误的情况。
         self.cancel.take();
         result.map_err(|e| anyhow!("initial dial task failed: {e}"))?
     }
@@ -740,6 +807,7 @@ impl InitialDialTask<'_> {
 impl Drop for InitialDialTask<'_> {
     fn drop(&mut self) {
         let Some(cancel) = self.cancel.take() else { return };
+        // 析构时先通知取消，再等待任务交还资源。不能仅丢弃 JoinHandle，否则任务仍可能继续运行。
         let _ = cancel.send(());
         // 如果拨号恰好先完成，任务已交出租约，由当前线程补做清理。
         if let Ok(Ok((lease, _))) = self.runtime.block_on(&mut self.task) {
@@ -748,15 +816,42 @@ impl Drop for InitialDialTask<'_> {
     }
 }
 
+// 只记录中转主机和端口。URL 可能包含凭据、证书参数及路径，不能直接格式化。
+fn relay_address(url: &RelayUrl) -> String {
+    let host = url.host_str().unwrap_or("unknown");
+    match url.port_or_known_default() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    }
+}
+
+fn log_candidates(trace: &ViewerTrace, direct: &[SocketAddr], relays: &[RelayUrl], attempt: u32, limit: Duration) {
+    if !trace.enabled(tracing::Level::DEBUG) { return; }
+    trace.record(|| {
+        tracing::debug!(target: "dial", attempt, timeout_ms = limit.as_millis(), direct_count = direct.len(), relay_count = relays.len(), "Dial candidates");
+        for (index, addr) in direct.iter().enumerate() {
+            tracing::debug!(target: "dial", index, address = %addr, "Direct candidate");
+        }
+        for (index, relay) in relays.iter().enumerate() {
+            tracing::debug!(target: "dial", index, address = %relay_address(relay), "Relay candidate");
+        }
+    });
+}
+
 fn start_initial_dial<'a>(runtime: &'a tokio::runtime::Runtime, args: &ViewArgs, mut link: Link, trace: ViewerTrace) -> InitialDialTask<'a> {
     // 显式强制中转优先。只有来自保存偏好的中转模式允许在短超时后退回自动线路。
     let relay_only = args.relay_only || (!link.own().is_empty() && crate::quality::saved(&args.id.to_string()).relay_only);
     let limit = if relay_only && !args.relay_only && !link.testing_relay() { RELAY_TRY } else { Duration::from_secs(15) };
+    // 一个取消信号同时覆盖端点绑定和实际拨号，发送端由 InitialDialTask 持有。
     let (cancel, mut cancelled) = tokio::sync::oneshot::channel();
     let task = runtime.spawn(crate::session_log::task(async move {
         // 绑定和拨号都可取消。获得租约之后，取消路径也必须区分自建端点和借用端点。
+        trace.record(|| tracing::trace!(target: "task", "Initial dial task started"));
+        trace.record(|| tracing::debug!(target: "endpoint", plan = ?link.plan_source, provider = if matches!(&link.provider, EndpointProvider::Session(_)) {"session"} else {"shared"},
+            public_allowed = link.relays.public, own_relays = link.relays.own.len(), "Endpoint policy"));
         let bind_start = Instant::now();
         trace.record(|| tracing::debug!(target: "dial", relay_only, "Preparing dial endpoint"));
+        // 第一次选择借用接收端，以便绑定成功之后仍能在第二次选择中监听同一信号。
         let lease = tokio::select! {
             _ = &mut cancelled => bail!("viewer closed"),
             lease = link.open(relay_only) => lease?,
@@ -765,19 +860,24 @@ fn start_initial_dial<'a>(runtime: &'a tokio::runtime::Runtime, args: &ViewArgs,
             elapsed_ms = bind_start.elapsed().as_millis(), "Endpoint ready"));
         log!("viewer startup: endpoint creation {} ms", bind_start.elapsed().as_millis());
         // 先保存地址快照，拨号内部可能移除失败的候选，恢复时仍需比较新旧端口。
+        trace.record(|| tracing::trace!(target: "endpoint", "Endpoint lease acquired"));
         let (tried_addrs, relays) = link.dial_parts(relay_only);
+        log_candidates(&trace, &tried_addrs, &relays, 1, limit);
         trace.record(|| tracing::info!(target: "dial", relay_only, direct_count = tried_addrs.len(), relay_count = relays.len(),
             timeout_ms = limit.as_millis(), "Starting initial dial"));
         log!("initial dial ({}): {} direct addr(s), {} relay(s)", if relay_only { "relay-only" } else { "auto" }, tried_addrs.len(), relays.len());
+        // 首拨计时从发起网络连接开始，端点创建耗时已单独记录。
         let started_at = Instant::now();
         let (outcome, funnel) = tokio::select! {
             _ = cancelled => {
+                // 此时任务已经拿到租约但尚未交给 run_core，必须在任务内完成回收。
                 lease.close_owned().await;
                 bail!("viewer closed")
             }
             result = dial_link(&lease.endpoint, &mut link, relay_only, limit) => result,
         };
         // 超时和网络错误仍是有效的首拨结果，交给统一恢复逻辑判断能否重试。
+        trace.record(|| tracing::trace!(target: "task", "Initial dial task completed"));
         Ok((lease, DialAttempt { link, relay_only, tried_addrs, started_at, outcome, funnel }))
     }));
     InitialDialTask { runtime, task, cancel: Some(cancel) }
@@ -811,13 +911,17 @@ fn retry_failed_initial_dial(
         attempt.relay_only = false;
         *lease = runtime.block_on(while_open(None, link.open(false)))??;
         // 沿用首拨的计时起点，仅替换本次拨号的结果和统计。此分支结束后不再刷新地址重试。
+        if trace.enabled(tracing::Level::DEBUG) {
+            let (direct, relays) = link.dial_parts(false);
+            log_candidates(trace, &direct, &relays, 2, Duration::from_secs(15));
+        }
         (attempt.outcome, attempt.funnel) = runtime.block_on(while_open(None, dial_link(&lease.endpoint, link, false, Duration::from_secs(15))))?;
     } else if link.uses_node() {
         // 自动线路可能碰到节点尚未上线或旧地址失效。把刷新、等待上线和重拨一起纳入窗口关闭监听。
         trace.record(|| tracing::info!(target: "dial", "Refreshing candidate addresses before retry"));
         log!("initial dial did not connect; refreshing candidates from local node and retrying once");
         (attempt.outcome, attempt.funnel) =
-            runtime.block_on(while_open(None, refresh_candidates_and_redial(lease, link, &attempt.tried_addrs)))??;
+            runtime.block_on(while_open(None, refresh_candidates_and_redial(lease, link, &attempt.tried_addrs, trace)))??;
     } else {
         // 手动提供的自动线路没有大厅候选地址来源，保留原始失败原因。
         return Ok(false);
@@ -830,11 +934,15 @@ async fn refresh_candidates_and_redial(
     lease: &mut crate::lobby::OutboundEndpoint,
     link: &mut Link,
     tried_addrs: &[SocketAddr],
+    trace: &ViewerTrace,
 ) -> Result<(net::DialResult, net::DialFunnel)> {
     // 清除端点记住的旧 IP 路径，只有中转配置变化才重建端点。
     lease.endpoint.clear_ip_addrs(link.id).await;
     // 刷新函数先合并候选地址，返回值只表示中转配置是否改变。仅地址变化时可以沿用端点。
-    if refresh_link_from_node(link).await? {
+    let changed = refresh_link_from_node(link).await?;
+    trace.record(|| tracing::debug!(target: "dial", previous_direct_count = tried_addrs.len(), updated_direct_count = link.addrs.len(),
+        endpoint_rebuild = changed, "Connection plan refreshed"));
+    if changed {
         lease.close_owned().await;
         *lease = link.open(false).await?;
     }
@@ -855,6 +963,10 @@ async fn refresh_candidates_and_redial(
         let _ = tokio::time::timeout(Duration::from_millis(1200), lease.endpoint.online()).await;
     }
     // 自动线路重拨另有 10 秒预算，上面的上线等待不占用这段时间。
+    if trace.enabled(tracing::Level::DEBUG) {
+        let (direct, relays) = link.dial_parts(false);
+        log_candidates(trace, &direct, &relays, 2, Duration::from_secs(10));
+    }
     Ok(dial_link(&lease.endpoint, link, false, Duration::from_secs(10)).await)
 }
 
@@ -910,12 +1022,14 @@ fn finish_dial_and_run_session(
     // 先让恢复流程更新租约与拨号状态，再取出最终线路，确保连接、端点和统计来自同一次拨号。
     let retried = retry_failed_initial_dial(runtime, args, lease, &mut attempt, &trace)
         .inspect_err(|e| trace.failure("dial_retry", e))?;
+    // 恢复后从同一次尝试取出线路、结果和统计，避免重试成功却沿用首拨失败的线路信息。
     let DialAttempt { link, relay_only, started_at: dial_start, outcome, funnel, .. } = attempt;
     // 最终仍未连通时直接返回，不再等待解码线程或发送 Hello。
     let conn = connection_from_dial_result(outcome).inspect_err(|e| trace.failure("quic_connect", e))?;
     // dial_ms 从首拨开始算，包含中途的恢复耗时。路径、RTT 和 funnel 取最终成功的那次拨号。
     let connected_at = Instant::now();
     let dial_ms = connected_at.duration_since(dial_start).as_millis() as u64;
+    // 记录握手前的路径快照；首帧显示时会再次取样，两者可能因 QUIC 路径迁移而不同。
     let (init_path, _, init_rtt_ms) = net::selected_path(&conn);
     trace.record(|| tracing::info!(target: "dial", path = path_kind_code(init_path), rtt_ms = %format_rtt_wire(init_path, init_rtt_ms),
         elapsed_ms = dial_ms, retried, "QUIC connection established"));
@@ -934,6 +1048,18 @@ fn finish_dial_and_run_session(
     };
 
     // 现在才等待解码能力，探测与网络并行的部分不计入额外等待时间。
+    trace.record(|| tracing::debug!(target: "dial", lan = initial_dial.funnel.lan_v4, overlay = initial_dial.funnel.overlay_v4,
+        wan = initial_dial.funnel.wan_v4, ipv6 = initial_dial.funnel.ipv6, relays = initial_dial.funnel.relay_count, warmup_ms = initial_dial.funnel.warmup_wait_ms,
+        primary_ms = initial_dial.funnel.primary_elapsed_ms, total_ms = initial_dial.funnel.total_elapsed_ms, fallback = ?initial_dial.funnel.fallback_reason, "Dial timing breakdown"));
+    if trace.enabled(tracing::Level::DEBUG) {
+        for path in conn.paths().iter().filter(|p| p.is_selected()) {
+            trace.record(|| match path.remote_addr() {
+                iroh::TransportAddr::Ip(addr) => tracing::debug!(target: "dial", address = %addr, "Selected direct address"),
+                iroh::TransportAddr::Relay(url) => tracing::debug!(target: "dial", address = %relay_address(url), "Selected relay"),
+                _ => (),
+            });
+        }
+    }
     let (presentation, hevc_caps) = display.resolve_decoder(&mut initial_dial);
     if hevc_caps.is_err() {
         trace.record(|| tracing::warn!(target: "render", "Decoder probe failed, falling back to H.264"));
@@ -943,6 +1069,9 @@ fn finish_dial_and_run_session(
     // desktop_hello 从 watch 接收端读取当前能力。首次握手只需要快照，因此无需保留发送端。
     let (_, mut initial_caps) = watch::channel(caps);
     // 从最终线路取证明，因为重建端点可能更新证明。根据分离授权和能力位选择对应的 Hello 消息。
+    trace.record(|| tracing::debug!(target: "handshake", primary = args.display.is_none(), view_only = args.view_only,
+        fps = settings.quality.fps, auto_fps = settings.quality.auto_fps, max_kbps = settings.quality.kbps, short_side = settings.quality.short,
+        yuv444 = settings.quality.yuv444, hevc = caps & CAN_HEVC != 0, hevc444 = caps & CAN_HEVC444 != 0, "Preparing Desktop Hello"));
     let hello = desktop_hello(&mut initial_caps, link.proof(), settings.quality, settings.display, settings.restore);
     let primary = args.display.is_none();
     // 这里只等待控制流打开和请求写入。first_stream 连同可能的发送错误一起交给 run_connected，
@@ -965,7 +1094,9 @@ fn finish_dial_and_run_session(
         format_dial_funnel(&initial_dial.funnel, retried)
     );
     // 连接、首个控制流和统计必须来自同一次拨号。会话接管它们以及已准备好的输入和渲染资源。
+    // Route 持有同一端点的句柄，克隆不会再绑定 UDP 端口。后续切线只更新活动线路。
     let route = Route { link, ep: lease.endpoint.clone(), lease: lease.clone(), relay_only };
+    // 将首个控制流的结果原样传给握手阶段，主机交接引起的写失败仍有恢复机会。
     let connected = super::session::ConnectedViewer { trace, route, conn, initial_dial, first_stream, caps, input, presentation };
     run_connected(runtime, args, connected)
 }
@@ -1000,6 +1131,7 @@ impl Route {
     }
 
     pub(super) async fn dial(&mut self, limit: Duration) -> net::DialResult {
+        // 重连继续使用 Route 保存的当前线路，首拨统计不会被后续尝试覆盖。
         let (res, _) = dial_link(&self.ep, &mut self.link, self.relay_only, limit).await;
         res
     }
@@ -1009,6 +1141,7 @@ impl Route {
     /// bounded so a stalled/absent pipe never blocks reconnect.
     pub(super) async fn refresh_from_node(&mut self) -> Result<()> {
         let changed = refresh_link_from_node(&mut self.link).await?;
+        // 借用的端点每次恢复都要重新向节点申请，即使中转列表没有变化。
         if changed || self.lease.borrowed {
             self.switch(self.relay_only).await?;
         }
@@ -1182,6 +1315,12 @@ pub(super) async fn watch_lan_upgrade(ep: Endpoint, conn: Connection) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relay_log_excludes_credentials_and_query() {
+        let url = "https://user:secret@relay.example:7843/private?token=sensitive#frag".parse().unwrap();
+        assert_eq!(relay_address(&url).replace(".:", ":"), "relay.example:7843");
+    }
 
     #[test]
     fn live_direct_reply_preserves_empty_slots_and_requires_exact_framing() {

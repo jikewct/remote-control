@@ -2298,6 +2298,7 @@ impl Backend {
         let sh = self.sh.clone();
         let name = name.to_string();
         // 从已有的账户目录快照取设备码。局域网临时设备可能没有账户信息。
+        // 账号设备码只用于标识日志文件。大厅里手动添加的设备可能没有账号记录，仍允许连接。
         let device_code = self.snap().devs.iter().find(|d| d.id == id).and_then(|d| d.account.as_ref()).map(|a| a.device_code.clone());
         let r = std::thread::Builder::new().name("session".into()).spawn(move || {
             #[cfg(feature = "embedded")]
@@ -2832,7 +2833,13 @@ fn session(sh: &Arc<Sh>, id: EndpointId, name: &str, device_code: Option<String>
         Err(e) => { log!("lobby: could not open {}: {e}", path.display()); crate::session_log::Sink::Stderr }
     };
     crate::session_log::root(sink, || {
-        crate::view::ViewerTrace::run(&sh.key, name, device_code.as_deref(), id, "lobby", |trace| {
+        // 保留大厅原有输出，同时为这个窗口单独创建连接日志，节点查询失败也能定位到本次尝试。
+        // 进程内窗口在解析完整计划前就需要记录查询失败，提前读取大厅透传的日志选项。
+        let level = sh.view_args.iter().enumerate().find_map(|(i, arg)| {
+            let value = if arg == "--viewer-log" { sh.view_args.get(i+1)?.as_str() } else { arg.strip_prefix("--viewer-log=")? };
+            value.parse().ok()
+        });
+        crate::view::ViewerTrace::run(&sh.key, name, device_code.as_deref(), id, "lobby", level, |trace| {
             session_in_process(sh, id, name, device_code.clone(), click_at, trace)
         })
     })
@@ -2842,6 +2849,7 @@ fn session(sh: &Arc<Sh>, id: EndpointId, name: &str, device_code: Option<String>
 fn session_in_process(sh: &Arc<Sh>, id: EndpointId, name: &str, device_code: Option<String>, click_at: Instant, trace: crate::view::ViewerTrace) -> Result<()> {
     let device = sh.snap.lock().unwrap().me.parse().context("missing local device identity")?;
     let source = ViewerSource { sh: sh.clone(), _outbound_user: sh.outbound_users.clone(), device };
+    // 使用大厅已有运行时同步等待计划，避免为每个 Windows 窗口再启动一套工作线程。
     let started = Instant::now();
     let plan = sh.rt.block_on(source.plan(id)).inspect_err(|e| trace.failure("dial_plan", e))?;
     trace.record(|| tracing::info!(target: "node", elapsed_ms = started.elapsed().as_millis(), "Received connection plan from lobby"));
@@ -2891,6 +2899,7 @@ fn session_in_process(sh: &Arc<Sh>, id: EndpointId, name: &str, device_code: Opt
         sh.changed();
     });
     let current = Arc::downgrade(sh);
+    // 登记句柄前重新检查会话，处理用户在建窗期间取消连接的竞态。
     let register = Box::new(move |window: crate::window::ViewerWindowHandle| {
         if let Some(sh) = current.upgrade() && let Some(e) = sh.sessions.lock().unwrap().get_mut(&id) && !e.cancelled {
             e.viewer = Some(window);
@@ -2900,6 +2909,7 @@ fn session_in_process(sh: &Arc<Sh>, id: EndpointId, name: &str, device_code: Opt
         false
     });
     let gpu_cache = cached_hevc_hint(Some(&sh.hevc_caps), &sh.view_args);
+    // 将连接计划、状态回调、窗口注册和 GPU 缓存一次性交给查看器，后续只借用大厅资源。
     let launch = crate::view::LobbyLaunch { source, plan, click_at, report, register, gpu_cache };
     view.device_code = device_code;
     let result = crate::view::run_lobby(view, launch, trace);
@@ -2910,6 +2920,7 @@ fn session_in_process(sh: &Arc<Sh>, id: EndpointId, name: &str, device_code: Opt
 /// Runs `view` with a session key of its own and the node's proof for it,
 /// following its `@status` lines. Errors are what the user is told.
 fn session(sh: &Arc<Sh>, id: EndpointId, name: &str, device_code: Option<String>, click_at: Instant) -> Result<()> {
+    // 非 Windows 大厅为子进程生成一次性会话身份。只把公钥提交给本机节点签发证明。
     let session_key = SecretKey::generate();
     let reply = sh.request(&format!("dial-proof\t{id}\t{}", session_key.public()))?;
     let (proof, dial, _) = dial_proof_reply(&reply, session_key.public())?;
@@ -2921,6 +2932,7 @@ fn session(sh: &Arc<Sh>, id: EndpointId, name: &str, device_code: Option<String>
     let own = f.get(2).copied().unwrap_or("");
     let public = f.get(3) != Some(&"0");
 
+    // 命令行只包含目标和线路等启动参数。会话私钥与证明通过子进程标准输入单独传递。
     let mut args: Vec<String> = vec!["view".into(), id.to_string(), "--name".into(), name.into(), "--proof-stdin".into()];
     for a in &addrs {
         args.extend(["--addr".into(), a.clone()]);
@@ -2968,6 +2980,7 @@ fn session(sh: &Arc<Sh>, id: EndpointId, name: &str, device_code: Option<String>
     if !sh.view_args.iter().any(|x| x == "--key" || x.starts_with("--key=")) {
         cmd.arg("--key").arg(&sh.key);
     }
+    // 父进程写入凭据并读取状态，标准错误保留在原有诊断通道，和 Viewer 的会话日志分开。
     cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(child_stderr);

@@ -311,6 +311,7 @@ pub(crate) fn open(owner: HWND) -> windows::core::Result<()> {
             monitor_menu: false,
             more_menu: false,
             more_privacy: false,
+            more_log: false,
             more_guide: false,
             more_mac_keys: false,
             mon_view: MonView::List,
@@ -785,6 +786,20 @@ pub(super) fn run_mon_action(st: &mut State, action: MonAction) -> MonEffect {
                 window::open_unlock_dialog();
             }
         }
+        MonAction::MoreOpenLog | MonAction::MoreBackFromLog => {
+            st.more_log = action == MonAction::MoreOpenLog;
+            st.mon_hover = None;
+            st.mon_pressed = None;
+        }
+        MonAction::OpenSessionLog | MonAction::CopySessionLogPath => {
+            st.more_menu = false;
+            st.more_log = false;
+            if action == MonAction::OpenSessionLog {
+                crate::view::open_session_log();
+            } else {
+                crate::view::copy_session_log_path(st.owner);
+            }
+        }
         MonAction::MoreTerminal => {
             st.more_menu = false;
             st.more_privacy = false;
@@ -1117,6 +1132,7 @@ fn act(part: Part) {
                 stop_win_watch = s.monitor_menu;
                 s.more_menu = !s.more_menu;
                 s.more_privacy = false;
+                s.more_log = false;
                 s.more_guide = false;
                 s.more_mac_keys = false;
                 s.stats = false;

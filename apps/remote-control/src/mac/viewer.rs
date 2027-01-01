@@ -2340,7 +2340,9 @@ define_class!(
         fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
             let on = |b: bool| if b { NSControlStateValueOn } else { NSControlStateValueOff };
             let action = item.action();
-            if action == Some(sel!(togglePrivacy:)) {
+            if action == Some(sel!(openSessionLog:)) || action == Some(sel!(copySessionLogPath:)) {
+                crate::view::has_session_log()
+            } else if action == Some(sel!(togglePrivacy:)) {
                 let status = privacy_status();
                 item.setTitle(&NSString::from_str(status.title));
                 set_subtitle(item, (!status.note.is_empty()).then_some(status.note));
@@ -2509,6 +2511,7 @@ define_class!(
 
         #[unsafe(method(windowDidEnterFullScreen:))]
         fn window_did_enter_full_screen(&self, _n: &NSNotification) {
+            crate::view::session_trace().record(|| tracing::info!(target: "window", fullscreen = true, "Fullscreen changed"));
             FULLSCREEN.store(true, Ordering::SeqCst);
             TRANSITION.store(false, Ordering::Release);
             cursor_changed();
@@ -2517,6 +2520,7 @@ define_class!(
 
         #[unsafe(method(windowDidExitFullScreen:))]
         fn window_did_exit_full_screen(&self, _n: &NSNotification) {
+            crate::view::session_trace().record(|| tracing::info!(target: "window", fullscreen = false, "Fullscreen changed"));
             // Finishing the transition resumes queued fullscreen and group work even without input.
             finish_fullscreen_exit(&FULLSCREEN, &TRANSITION, reset_and_mark_local_cursor, wake_ui);
             refresh_chrome();
@@ -2546,6 +2550,16 @@ define_class!(
             {
                 choose_session(cmd.ivars(), self.ivars().window_baseline.get());
             }
+        }
+
+        #[unsafe(method(copySessionLogPath:))]
+        fn copy_session_log_path(&self, _sender: Option<&AnyObject>) {
+            crate::view::copy_session_log_path();
+        }
+
+        #[unsafe(method(openSessionLog:))]
+        fn open_session_log(&self, _sender: Option<&AnyObject>) {
+            crate::view::open_session_log();
         }
 
         #[unsafe(method(shortcutGuide:))]
@@ -3038,6 +3052,19 @@ fn session(mtm: MainThreadMarker, target: &Target, shortcuts: bool, keep: bool) 
     set_menu_icon(&status_item, "info.circle");
     status_item.setSubmenu(Some(&dynamic_menu(mtm, target, Panel::Status)));
     session.addItem(&status_item);
+    // 工具栏「更多」和系统「会话」菜单共用同一组日志操作。
+    let log_title = tr("日志", "Log");
+    let log_item = item(mtm, log_title, None, "", None);
+    set_menu_icon(&log_item, "doc.text");
+    let log_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(log_title));
+    let open = item(mtm, tr("打开", "Open"), Some(sel!(openSessionLog:)), "", Some(target));
+    set_menu_icon(&open, "doc");
+    log_menu.addItem(&open);
+    let copy = item(mtm, tr("复制路径", "Copy Path"), Some(sel!(copySessionLogPath:)), "", Some(target));
+    set_menu_icon(&copy, "doc.on.doc");
+    log_menu.addItem(&copy);
+    log_item.setSubmenu(Some(&log_menu));
+    session.addItem(&log_item);
     let guide = item(
         mtm,
         tr("快捷键指南", "Keyboard Shortcuts"),

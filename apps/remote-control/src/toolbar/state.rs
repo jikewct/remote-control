@@ -408,6 +408,10 @@ pub(super) enum MonAction {
     MoreSendSas,
     MoreUnlock,
     MoreTerminal,
+    MoreOpenLog,
+    MoreBackFromLog,
+    OpenSessionLog,
+    CopySessionLogPath,
     MoreOpenPrivacy,
     MoreBackFromPrivacy,
     MoreOpenGuide,
@@ -635,6 +639,7 @@ pub(super) struct State {
     /// The 隐私屏 sub-view inside the ··· menu is open.
     pub(super) more_privacy: bool,
     /// The 使用指南 sub-view inside the ··· menu is open.
+    pub(super) more_log: bool,
     pub(super) more_guide: bool,
     /// Mac host: the Mac shortcuts sub-view inside the ··· menu is open.
     pub(super) more_mac_keys: bool,
@@ -726,6 +731,7 @@ pub(super) fn dismiss_popup_state(s: &mut State) -> bool {
         | std::mem::take(&mut s.more_menu);
     if closed {
         s.more_privacy = false;
+        s.more_log = false;
         s.more_guide = false;
         s.more_mac_keys = false;
         s.sliders.clear();

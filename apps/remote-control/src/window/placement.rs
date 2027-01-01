@@ -351,6 +351,7 @@ pub fn toggle_fullscreen() {
 pub(super) fn toggle_fullscreen_on_ui(hwnd: HWND) {
     let win = crate::window::current_instance();
     let before = win.placement.full_wp.lock().unwrap_or_else(|e| e.into_inner()).take();
+    crate::view::session_trace().record(|| tracing::info!(target: "window", fullscreen = before.is_none(), "Fullscreen requested"));
     let visible = if super::boss_hidden() { WINDOW_STYLE(0) } else { WS_VISIBLE };
     unsafe {
         match before {

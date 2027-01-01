@@ -319,6 +319,8 @@ pub(super) async fn stats_loop(
     let mut session_epoch = 1u64;
     let mut last_conn_id = sh.active_conn.lock().unwrap().stable_id();
     let mut host_sample_seq = 0u64;
+    let mut stalled_since = None;
+    let mut no_present_ticks = 0u32;
     let mut last_tick = Instant::now();
     let mut degrade_hint: Option<String> = None;
     let mut degrade_hint_checked: Option<Instant> = None;
@@ -434,6 +436,29 @@ pub(super) async fn stats_loop(
             active_degrade_hint,
         );
         let raw_hint = sh.hint.load(Ordering::Relaxed);
+        // 只复用每秒的统计快照。静态桌面没有新帧很常见，持续收到完整帧却不再呈现才报警。
+        let interval = if sh.trace.enabled(tracing::Level::TRACE) { 5 } else { 30 };
+        if t % interval == 0 {
+            sh.trace.record(|| tracing::debug!(target: "performance", path = path_kind_code(path), rtt_ms = %format_rtt_wire(path, path_rtt),
+                fps = r.presented, bitrate_mbps = %format_args!("{mbps:.2}"), lost = k.lost, ready_frames = k.ready_frames,
+                decode_errors = r.errors, size = ?stream, paused, window_ms, "Session statistics"));
+        }
+        let monitoring = first_frame.is_some() && !paused && raw_hint == crate::proto::HINT_NONE
+            && !sh.waiting.load(Ordering::Relaxed) && !sh.reconnecting.load(Ordering::Relaxed)
+            && wstate.focused.load(Ordering::Relaxed);
+        if !monitoring || r.presented > 0 || k.ready_frames == 0 {
+            no_present_ticks = 0;
+            if !monitoring { stalled_since = None; }
+            if r.presented > 0 && let Some(start) = stalled_since.take() {
+                sh.trace.record(|| tracing::info!(target: "performance", elapsed_ms = Instant::now().duration_since(start).as_millis(), "Presentation resumed"));
+            }
+        } else {
+            no_present_ticks += 1;
+            if no_present_ticks == 3 && stalled_since.is_none() {
+                stalled_since = Some(Instant::now());
+                sh.trace.record(|| tracing::warn!(target: "performance", ready_frames = k.ready_frames, decode_errors = r.errors, "Frames received without presentation"));
+            }
+        }
         let hint = hint_text(raw_hint);
         let no_sas = sh.no_sas.lock().unwrap().is_some_and(|t| t.elapsed() < NO_SAS_SHOWN);
         let shown = if no_sas && matches!(raw_hint, crate::proto::HINT_NONE | crate::proto::HINT_ELEVATED) {
@@ -580,15 +605,15 @@ fn picture_line(f: &[&str]) -> bool {
     };
     let num = f.get(1).and_then(|v| v.parse::<u16>().ok());
     match (f.first().copied(), res, num) {
-        (Some("res"), Some(r), _) => quality::choose(|c| c.res = r),
-        (Some("fps"), Some(Res::Auto), _) => quality::choose(|c| c.fps = 0),
-        (Some("fps"), _, Some(n)) if n <= 255 => quality::choose(|c| c.fps = n as u8),
-        (Some("mbps"), _, Some(n)) => quality::choose(|c| c.mbps = n),
+        (Some("res"), Some(r), _) => quality::current().choose_from("script", |c| c.res = r),
+        (Some("fps"), Some(Res::Auto), _) => quality::current().choose_from("script", |c| c.fps = 0),
+        (Some("fps"), _, Some(n)) if n <= 255 => quality::current().choose_from("script", |c| c.fps = n as u8),
+        (Some("mbps"), _, Some(n)) => quality::current().choose_from("script", |c| c.mbps = n),
         (Some("sharp"), _, _) if matches!(f.get(1).copied(), Some("on" | "off")) => {
-            quality::choose(|c| c.sharp = f[1] == "on")
+            quality::current().choose_from("script", |c| c.sharp = f[1] == "on")
         }
         (Some("route"), _, _) if matches!(f.get(1).copied(), Some("auto" | "relay")) => {
-            quality::choose(|c| c.relay_only = f[1] == "relay")
+            quality::current().choose_from("script", |c| c.relay_only = f[1] == "relay")
         }
         _ => return false,
     }

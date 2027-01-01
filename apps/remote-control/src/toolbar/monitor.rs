@@ -1748,6 +1748,19 @@ pub(super) fn more_menu_layout_with_dc(
     look: &Look,
     pal: &Pal,
 ) -> MonLayout {
+    // 日志属于本地查看器，连接不同系统的主机时复用同一子菜单。
+    if st.more_log {
+        let (pad, w) = (px(6), px(244));
+        let mut elems = Vec::new();
+        let mut y = pad;
+        sub_header(&mut elems, px, pal, pad, w, &mut y, tr("日志", "Log"), MonAction::MoreBackFromLog);
+        let items = vec![
+            (ActionIconKind::Guide, tr("打开", "Open"), None, MonAction::OpenSessionLog),
+            (ActionIconKind::Guide, tr("复制路径", "Copy path"), None, MonAction::CopySessionLogPath),
+        ];
+        append_more_rows(c, fonts, &mut elems, px, pal, pad, w, &mut y, items);
+        return MonLayout { size: (w, y + pad), radius: px(12), elems };
+    }
     if look.host_mac {
         return mac_host::more_menu_layout_with_dc(c, fonts, px, st, look, pal);
     }
@@ -1808,6 +1821,9 @@ pub(super) fn more_menu_layout_with_dc(
         Some("PowerShell"),
         MonAction::MoreTerminal,
     ));
+    if crate::view::has_session_log() {
+        items.push((ActionIconKind::Guide, tr("日志", "Log"), Some("›"), MonAction::MoreOpenLog));
+    }
     items.push((
         ActionIconKind::Guide,
         tr("使用指南", "User guide"),

@@ -136,11 +136,14 @@ fn make_sim(a: &ViewArgs) -> Option<crate::lossim::LossSim> {
 pub(super) type HelloStreams = Result<(SendStream, RecvStream, Instant), String>;
 
 pub(super) async fn send_hello(conn: &Connection, hello: Msg, primary: bool) -> HelloStreams {
+    // Hello 和后续输入共用这一条双向流。先取得读写两端，握手成功后分别交给读任务和写任务。
     let (mut send, recv) = conn.open_bi().await.map_err(|e| format!("{}: {e:#}", tr("打开控制通道失败", "Failed to open control channel")))?;
     let send_err = |e| format!("{}: {e:#}", tr("发送连接请求失败", "Failed to send connection request"));
     send.write_all(&hello.encode()).await.map_err(send_err)?;
+    // 时间戳只覆盖 Hello 写入，不等主机回复，也不包含后续音频配置的写入时间。
     let sent = Instant::now();
     if primary {
+        // 只有主窗口发送音频偏好，避免分屏窗口反复改变同一台主机的音频设置。
         send.write_all(&Msg::Audio(crate::audio::config::choice()).encode()).await.map_err(send_err)?;
     }
     Ok((send, recv, sent))
@@ -162,41 +165,53 @@ pub(super) struct ConnectedViewer {
 // 窗口、渲染线程和控制写任务跨重连复用。控制读流、视频接收、单向流分发和看门狗
 // 随 QUIC 连接更换。首次握手在当前线程等待，运行中的重连交给后台任务。
 pub(super) fn run_connected(runtime: &tokio::runtime::Runtime, args: &ViewArgs, connected: ConnectedViewer) -> Result<()> {
+    // 拆开首拨移交的资源。route 可能在服务交接时被替换，输入和渲染资源则归整个窗口持有。
     let ConnectedViewer { trace, mut route, conn, initial_dial, first_stream, caps, input, presentation } = connected;
     // 会话级资源一直保留到窗口退出。每次重连只替换网络连接及其接收任务。
     #[cfg(windows)]
     let _wlan_lifetime = keep_wlan_low_latency_until_exit()?;
+    // 准备可选的光标调试目录并记录此刻选中的线路。这里还没有收到桌面画面参数。
     prepare_connected_viewer(args, &conn, &initial_dial)?;
 
     // 先接管输入队列，再接入配置消息。早期窗口的时间基准必须和已入队的事件一起保留。
-    let controls = start_session_controls(runtime, input)?;
+    let controls = start_session_controls(runtime, input, trace.clone())?;
+    // 把长期共享状态、只由监督任务消费的事件、退出时需要回收的服务分别交给对应持有者。
     let (session, mut events, mut services) = initialize_session(args, &route, &conn, initial_dial, caps, controls, trace);
 
     // 首次握手可能跨越主机服务交接。成功后接管的是最终连接，不能再使用最初的流和任务。
+    // 在握手前保存父窗口授权版本，隐私屏切换后据此识别过期的分屏连接。
     let bound_scope = crate::popout_link::revision();
     let trace = &session.shared.trace;
+    // 此计时从接管首流后开始，包含等待主机响应和可能发生的服务交接。
     let handshake_started = Instant::now();
     let (active, picture) =
         complete_initial_handshake(runtime, args, &session, &mut services, &mut route, conn, first_stream, &mut events.hello_caps)
             .inspect_err(|e| trace.failure("desktop_handshake", e))?;
+    // 没有编码器名称时使用占位尺寸。此日志只表示可以进入窗口阶段，真正呈现由 on_first_frame 记录。
     trace.record(|| tracing::info!(target: "handshake", width = picture.width, height = picture.height,
         placeholder = picture.encoder.is_empty(), elapsed_ms = handshake_started.elapsed().as_millis(), "Desktop handshake complete"));
+    // 让首拨期间准备好的展示资源接入会话帧队列。失败时不会创建后续的重连监督任务。
+    trace.record(|| tracing::debug!(target: "window", width = picture.width, height = picture.height, platform = std::env::consts::OS, "Preparing presentation"));
     let window = open_window_and_start_rendering(args, &session, &picture, presentation)
         .inspect_err(|e| trace.failure("window_render", e))?;
     trace.record(|| tracing::info!(target: "session", "Renderer attached, monitoring connection"));
 
     // 窗口和渲染线程已经就绪，后台任务可以开始监测连接、处理切线和重连。
     start_session_monitoring(runtime, args, &session, &window.state, picture.encoder, route.link.uses_node());
+    // 重连任务独占线路和事件接收端，主线程仅保留等待窗口退出和清理服务所需的句柄。
     let reconnect = ReconnectManager {
         session: session.clone(),
         state: window.state.clone(),
         route,
         events,
         bound_scope,
+        // 普通指定屏幕的窗口不一定有父管道。只有配对的分屏才能等待父窗口提供新授权。
         paired_child: args.popout_pipe && !session.primary,
         clipboard: services.clipboard.clone(),
+        // 这里只复制复位信号，播放器的停止句柄留给 shutdown_session。
         audio_reset: services.audio_stop.as_ref().map(|stop| stop.0.clone()),
     };
+    // 从这一步起由监督任务维护活动连接。主线程不能再假定首拨连接一直有效。
     runtime.spawn(crate::session_log::task(reconnect.monitor_connection(active)));
     if let Some(path) = args.script.clone() {
         // 可选脚本与真实窗口使用相同的共享状态和帧队列。
@@ -206,6 +221,7 @@ pub(super) fn run_connected(runtime: &tokio::runtime::Runtime, args: &ViewArgs, 
 
     // 在当前线程等待窗口退出，先停本地生产者和播放器，再关闭最后一条活动线路。
     window.wait_until_closed();
+    // 窗口事件循环结束后统一回收服务，随后调用者 run_core 还会处理保留的拨号租约。
     shutdown_session(runtime, &session, window, services);
     Ok(())
 }
@@ -248,7 +264,7 @@ struct SessionControls {
 }
 
 // 转发任务和写任务只启动一次。窗口输入自带时间戳，配置消息由转发任务包装后进入同一队列。
-fn start_session_controls(rt: &tokio::runtime::Runtime, input: ViewerInput) -> Result<SessionControls> {
+fn start_session_controls(rt: &tokio::runtime::Runtime, input: ViewerInput, trace: ViewerTrace) -> Result<SessionControls> {
     // 同一个发送端也保存在窗口状态中，不能在这里重建队列或重置输入时钟。
     let ViewerInput { control: ctrl_tx, receiver: ctrl_rx, epoch: input_epoch } = input;
     let plain_ctrl = ctrl_tx.clone();
@@ -273,7 +289,7 @@ fn start_session_controls(rt: &tokio::runtime::Runtime, input: ViewerInput) -> R
     // writer_tx 只负责切换写入目标。Some 交付新控制流、锁定键能力和该连接专用的消息队列，
     // None 解除绑定，发送端全部释放才结束写任务。断线期间共享队列仍可接收设置变更。
     let (writer_tx, writer_rx) = mpsc::unbounded_channel();
-    rt.spawn(crate::session_log::task(run_control_writer(writer_rx, ctrl_rx, input_epoch)));
+    rt.spawn(crate::session_log::task(run_control_writer(writer_rx, ctrl_rx, input_epoch, trace)));
     Ok(SessionControls {
         control: ctrl_tx,
         plain_tx,
@@ -288,13 +304,16 @@ async fn run_control_writer(
     mut writer_rx: mpsc::UnboundedReceiver<Option<WriterBinding>>,
     mut ctrl_rx: mpsc::UnboundedReceiver<StampedMsg>,
     input_epoch: Instant,
+    trace: ViewerTrace,
 ) {
+    trace.record(|| tracing::trace!(target: "task", "Control writer started"));
     let mut pacer = MousePacer::default();
     let mut current: Option<(SendStream, Option<mpsc::UnboundedReceiver<Msg>>)> = None;
     let mut active_lock_keys: Option<watch::Receiver<u8>> = None;
     let mut carried: Vec<StampedMsg> = Vec::with_capacity(8);
     let mut batch: Vec<StampedMsg> = Vec::with_capacity(16);
     let mut wire: Vec<u8> = Vec::with_capacity(256);
+    // writer_rx 的外层 Option 表示通道是否还存在，内层 Option 表示当前是否绑定了连接。
     // 多个分支同时就绪时按顺序处理，先切换连接，再处理能力和连接专属消息，最后处理窗口输入。
     // carried 暂存断线时保留的设置，batch 和 wire 分别复用消息批次与编码缓冲区。
     loop {
@@ -306,12 +325,13 @@ async fn run_control_writer(
                     pacer = MousePacer::default();
                     // 先写入断线期间保留的设置和新连接的待发消息，成功后再发布锁定键能力。
                     if !write_pending_controls_on_bind(
-                        &mut stream, &mut ctrl_rx, &mut conn_ctrl_rx, &mut carried, &mut batch, &mut wire,
+                        &mut stream, &mut ctrl_rx, &mut conn_ctrl_rx, &mut carried, &mut batch, &mut wire, &trace,
                     ).await {
                         current = None;
                         active_lock_keys = None;
                         continue;
                     }
+                    trace.record(|| tracing::trace!(target: "control", "Control writer bound"));
                     current = Some((stream, Some(conn_ctrl_rx)));
                     set_lock_keys_supported(*lock_keys.borrow_and_update());
                     active_lock_keys = Some(lock_keys);
@@ -322,6 +342,7 @@ async fn run_control_writer(
                     active_lock_keys = None;
                     pacer = MousePacer::default();
                     current = None;
+                    trace.record(|| tracing::trace!(target: "control", "Control writer unbound"));
                     // 丢弃旧输入，仅保留持久设置。释放旧队列后，旧连接的关键帧请求不会进入新流。
                     let mut drained = Vec::new();
                     drain_stale_inputs_for_reconnect(&mut ctrl_rx, &mut drained);
@@ -389,8 +410,11 @@ async fn run_control_writer(
         }
         let (stream, _) = current.as_mut().expect("batch requires an active stream");
         wire.clear();
+        let controls = logged_controls(&trace, batch.iter());
         encode_stamped_batch(&mut wire, batch.drain(..));
-        if stream.write_all(&wire).await.is_err() {
+        let sent = stream.write_all(&wire).await.is_ok();
+        report_controls(&trace, controls, sent);
+        if !sent {
             set_lock_keys_supported(0);
             active_lock_keys = None;
             current = None;
@@ -398,6 +422,29 @@ async fn run_control_writer(
         }
     }
     set_lock_keys_supported(0);
+}
+
+// 只保留白名单中的设置。不能输出整个 Msg，输入、剪贴板和授权数据也经由此处。
+fn logged_controls<'a>(trace: &ViewerTrace, batch: impl Iterator<Item = &'a StampedMsg>) -> Vec<Msg> {
+    if !trace.enabled(tracing::Level::INFO) { return Vec::new(); }
+    batch.filter_map(|item| match &item.msg {
+        m @ (Msg::Quality(_) | Msg::SetDesktopResolution { .. } | Msg::SelectMonitor { .. } | Msg::Audio(_)) => Some(m.clone()),
+        _ => None,
+    }).collect()
+}
+
+fn report_controls(trace: &ViewerTrace, controls: Vec<Msg>, sent: bool) {
+    for msg in controls {
+        trace.record(|| match msg {
+            Msg::Quality(q) => tracing::debug!(target: "control", sent, fps = q.fps, max_kbps = q.kbps,
+                short_side = q.short, yuv444 = q.yuv444, "Quality request write result"),
+            Msg::SetDesktopResolution { width, height } => tracing::info!(target: "display", sent, width, height, "Desktop resolution request"),
+            Msg::SelectMonitor { index } => tracing::info!(target: "display", sent, index, "Display selection request"),
+            Msg::Audio(cfg) => tracing::debug!(target: "audio", sent, enabled = cfg.enabled, channels = cfg.channels,
+                lossless = cfg.lossless, "Audio request write result"),
+            _ => (),
+        });
+    }
 }
 
 // 输入控制流优先于音频和剪贴板。重绑时丢弃旧鼠标、按键等瞬时消息，避免在新桌面重放。
@@ -408,6 +455,7 @@ async fn write_pending_controls_on_bind(
     carried: &mut Vec<StampedMsg>,
     batch: &mut Vec<StampedMsg>,
     wire: &mut Vec<u8>,
+    trace: &ViewerTrace,
 ) -> bool {
     let _ = stream.set_priority(100);
     // Windows 还要同步重置指针状态，避免清空队列时产生跨连接的拖动。
@@ -423,8 +471,11 @@ async fn write_pending_controls_on_bind(
         return true;
     }
     wire.clear();
+    let controls = logged_controls(trace, carried.iter().chain(batch.iter()));
     encode_stamped_batch(wire, carried.drain(..).chain(batch.drain(..)));
-    stream.write_all(wire).await.is_ok()
+    let sent = stream.write_all(wire).await.is_ok();
+    report_controls(trace, controls, sent);
+    sent
 }
 
 // 只取当前已经到达的输入，避免等待下一条消息拖慢这一批。相对和绝对移动分别检查有效期。
@@ -539,6 +590,7 @@ fn initialize_session(
     if let Some(spec) = local().spec.get() {
         spec.caps.set(hello_caps.clone()).expect("single initial desktop session");
     }
+    // 跨线程共享的是本窗口的状态。连接切换时替换其中的活动句柄，保留统计、帧队列及日志归属。
     let sh = Arc::new(Shared {
         trace,
         // 只有可控制的主窗口可申请桌面分辨率。无效尺寸按未指定处理。
@@ -580,6 +632,7 @@ fn initialize_session(
     let id = a.id.to_string();
     // 线路选择单独交给重连任务处理。画质和音频配置通过控制流发送，只有主窗口接管音频。
     crate::quality::line_used(route.relay_only, !a.relay_only);
+    // 切线会重建端点，必须由监督任务串行执行；画质等普通配置仍沿控制流发送。
     let (line_tx, line_rx) = mpsc::unbounded_channel::<bool>();
     if !route.link.own().is_empty() {
         crate::quality::connect_line(line_tx);
@@ -590,6 +643,7 @@ fn initialize_session(
     if primary {
         crate::audio::config::connect(plain_tx.clone());
     }
+    // 有界音频队列限制积压；帧队列由渲染线程持续消费，恢复连接时无需重建窗口。
     let (audio_tx, audio_rx) = mpsc::channel::<bytes::Bytes>(crate::uni_demux::AUDIO_PACKETS);
     let frames = Arc::new(FrameQueue::default());
     let counters = Arc::new(Mutex::new(RxCounters::default()));
@@ -611,6 +665,7 @@ fn initialize_session(
         sim_loss: a.sim_loss,
         sim_burst: a.sim_burst,
     };
+    // 先保存音频接收端，主窗口首次成功写入 Hello 后再启动服务，避免交接期间重复启动。
     let services = SessionServices {
         audio_rx: Some(audio_rx),
         audio_stop: None,
@@ -671,6 +726,7 @@ impl ViewerSession {
         sh.waiting.store(false, Ordering::SeqCst);
         window::set_privacy_screen(false, String::new(), true, false);
         window::set_remote_lock_state(false, false);
+        // 画面参数决定能否激活连接，视频事件交给接收任务；两个通道都只服务本轮连接。
         let (info_tx, info_rx) = mpsc::unbounded_channel();
         let (rx_ev_tx, video_events) = mpsc::unbounded_channel();
         *sh.rx_events.lock().unwrap() = Some(rx_ev_tx.clone());
@@ -692,6 +748,7 @@ impl ViewerSession {
         }
         // 关键帧请求只属于当前连接。写任务解绑时会一起丢弃这个接收端。
         let (video_ctrl_tx, video_ctrl_rx) = mpsc::unbounded_channel();
+        // 暂存写流和接收任务，等主机允许显示后再把写流装入长期运行的控制写任务。
         PendingConnection {
             conn: conn.clone(),
             read,
@@ -709,6 +766,7 @@ impl ViewerSession {
     // video_rx::run 会重置帧队列代次，因此必须在允许接收新画面时才调用。
     fn start_video_receiver(&self, rt: &tokio::runtime::Handle, pending: &mut PendingConnection) -> tokio::task::JoinHandle<()> {
         let sim = (self.sim_loss > 0.0).then(|| crate::lossim::LossSim::new(self.sim_loss, self.sim_burst, now_us() ^ 0x9E37_79B9_7F4A_7C15));
+        self.shared.trace.record(|| tracing::trace!(target: "task", "Starting video receiver"));
         rt.spawn(crate::session_log::task(video_rx::run(
             pending.conn.clone(),
             self.frames.clone(),
@@ -724,6 +782,7 @@ impl ViewerSession {
     // 绑定新写流后再同步 DPI 和断开锁屏策略，避免把设置写到上一条连接。
     fn activate_connection(&self, pending: PendingConnection, video: tokio::task::JoinHandle<()>) -> ActiveConnection {
         let sh = &self.shared;
+        // 先公布活动连接，再发送绑定通知，让退出路径和首帧统计读到当前连接。
         *sh.active_conn.lock().unwrap() = pending.conn.clone();
         let _ = self.writer_tx.send(Some(pending.binding));
         pending.dpi.lock().unwrap().connected(&sh.ctrl, sh.hint.load(Ordering::Acquire));
@@ -751,6 +810,7 @@ fn complete_initial_handshake(
     let primary = session.primary;
     let id = &session.device_id;
     let init_screen = session.initial_screen;
+    // 用 take 消费一次首拨结果。后续循环一定属于服务交接，需要重新打开控制流。
     let mut first_stream = Some(first_stream);
     let mut handoff_deadline: Option<Instant> = None;
     loop {
@@ -781,8 +841,11 @@ fn complete_initial_handshake(
                 if primary {
                     services.start_once(rt)?;
                 }
+                // 先启动控制和媒体接收，再等待画面参数，避免阻塞负责产生这些参数的任务。
                 let mut pending = session.start_connection_readers(rt.handle(), route, &conn, send, recv, services.clipboard.as_ref());
+                sh.trace.record(|| tracing::trace!(target: "stream", "Control stream opened and readers started"));
                 let video = session.start_video_receiver(rt.handle(), &mut pending);
+                sh.trace.record(|| tracing::debug!(target: "handshake", timeout_ms = 18000, approval_timeout_ms = 55000, "Waiting for host response"));
                 let picture = rt.block_on(while_open(Some(&conn), wait_for_initial_picture(sh, &conn, &mut pending.info_rx)))?;
                 match picture {
                     Ok((width, height, encoder)) => {
@@ -847,6 +910,7 @@ async fn wait_for_initial_picture(sh: &Shared, conn: &Connection, info_rx: &mut 
         if sh.paused.load(Ordering::SeqCst) || is_blocking_hint(sh.hint.load(Ordering::SeqCst)) {
             break Ok((1280, 720, String::new()));
         }
+        // 主机等待用户批准时放宽限时，仍从同一个 asked 起点计算，状态变化不会重新计时。
         let limit = if sh.waiting.load(Ordering::SeqCst) { 55 } else { 18 };
         if conn.close_reason().is_some() || asked.elapsed() > Duration::from_secs(limit) {
             tokio::time::sleep(Duration::from_millis(300)).await;
@@ -924,6 +988,7 @@ fn open_window_and_start_rendering(
     let ctrl_tx = &sh.ctrl;
     let (width, height, encoder) = (picture.width, picture.height, &picture.encoder);
     log!("stream {width}x{height}, host encoder {encoder}");
+    // 这里可以报告 connected，但首帧还可能在等待关键帧、解码或呈现。
     sh.paused.report_connected(status);
     // Windows 的占位窗口在拿到有效流尺寸后更新。编码器为空表示主机还未返回真实画面信息。
     #[cfg(windows)]
@@ -1001,6 +1066,7 @@ fn start_session_monitoring(
             let mut tick = tokio::time::interval(Duration::from_millis(200));
             while !sh.quit.load(Ordering::Relaxed) {
                 tick.tick().await;
+                // 重连期间暂停 Ping，避免旧连接的心跳被排进即将绑定的新控制流。
                 if !sh.reconnecting.load(Ordering::Relaxed) {
                     let _ = sh.ctrl.send(Msg::Ping { t_us: now_us() });
                 }
@@ -1045,6 +1111,7 @@ impl ReconnectManager {
         let mut codec_epoch = 0;
         let runtime = tokio::runtime::Handle::current();
         loop {
+            // 每轮只监视当前连接的首包与活性。恢复成功后循环会用新连接重新建立看门狗。
             let watchdog = spawn_watchdog(&runtime, self.session.shared.clone(), active.conn.clone(), active.first_video);
             // 同时收到关闭和切线时优先处理关闭原因，避免丢失主机的明确拒绝。
             let change = loop {
@@ -1052,6 +1119,7 @@ impl ReconnectManager {
                     biased;
                     reason = active.conn.closed() => break Err(reason),
                     Ok(()) = self.events.hello_caps.changed() => {
+                        // 解码能力变化沿现有控制流协商，只有切线或连接关闭才退出内层循环。
                         let caps = *self.events.hello_caps.borrow_and_update();
                         if let Err(e) = send_codec_change(&self.session.shared.ctrl, caps, &mut codec_epoch) {
                             log!("codec fallback: {e}");
@@ -1086,6 +1154,7 @@ impl ReconnectManager {
 
             // 先停止旧连接的所有接收任务，再解绑写流。窗口、播放器和共享控制队列继续使用。
             self.begin_reconnect(message);
+            self.session.shared.trace.record(|| tracing::trace!(target: "task", "Cancelling previous connection readers"));
             active.read.abort();
             active.video.abort();
             active.uni.abort();
@@ -1105,6 +1174,7 @@ impl ReconnectManager {
             let Some(next) = self.reconnect(rejoin).await else {
                 return;
             };
+            // 把本轮成功的连接交给下一轮监督，窗口和事件接收端保持不变。
             active = next;
         }
     }
@@ -1208,6 +1278,9 @@ impl ReconnectManager {
     async fn reconnect(&mut self, rejoin: Option<Rejoin>) -> Option<ActiveConnection> {
         let rescope = rejoin == Some(Rejoin::Privacy);
         let started = Instant::now();
+        // 截止时间控制是否发起下一轮尝试。已开始的拨号、握手各有自己的等待限制。
+        self.session.shared.trace.record(|| tracing::debug!(target: "reconnect", rescope, refresh_node = self.route.link.uses_node(),
+            budget_ms = (!rescope).then_some(REJOIN_FOR.as_millis()).unwrap_or_default(), "Preparing reconnection"));
         let deadline = started + REJOIN_FOR;
         let mut attempts = match rejoin {
             Some(Rejoin::Lost) => Some(RejoinAttempts::new(CoreRejoin::Lost, started, deadline)),
@@ -1243,6 +1316,7 @@ impl ReconnectManager {
                     tokio::time::sleep(Duration::from_millis(200)).await;
                     continue;
                 };
+                // 取到新版本后再替换窗口授权。等待期间不允许复用上一版的私有画面。
                 attempt_scope = revision;
                 *local().child_grant.lock().unwrap() = grant;
             }
@@ -1272,7 +1346,8 @@ impl ReconnectManager {
             self.session.shared.trace.record(|| tracing::debug!(target: "reconnect", attempt_number, delay_ms = wait.as_millis(), "Starting reconnect attempt"));
             match self.try_reconnect(rescope, attempt_scope, rejoin.is_some()).await {
                 Ok(active) => {
-                    let (path, _, _) = net::selected_path(&active.conn);
+                    let (path, _, rtt) = net::selected_path(&active.conn);
+                    self.session.shared.trace.record(|| tracing::debug!(target: "reconnect", attempt_number, rtt_ms = %format_rtt_wire(path, rtt), "Connection restored"));
                     self.session.shared.trace.reconnected(started.elapsed(), path_kind_code(path));
                     return Some(active);
                 }
@@ -1328,6 +1403,7 @@ impl ReconnectManager {
             log!("refresh route: {e:#}");
             return Err(ReconnectFailure::Retry);
         }
+        // 刷新可能替换端点，拨号之前就同步给退出路径，即使本轮没有连通也能释放正确资源。
         *sh.active_ep.lock().unwrap() = self.route.lease.clone();
         if sh.quit.load(Ordering::Relaxed) || wstate.closed.load(Ordering::Relaxed) {
             return Err(ReconnectFailure::Stop);
@@ -1344,6 +1420,7 @@ impl ReconnectManager {
                 return Err(ReconnectFailure::Retry);
             }
         };
+        // 连接成功与用户关窗可能同时发生。此处再次检查，避免关闭后发布新的活动连接。
         if sh.quit.load(Ordering::Acquire) || wstate.closed.load(Ordering::Acquire) {
             let (code, reason) = viewer_close(sh.leaving_voluntarily(wstate));
             new_conn.close(code.into(), reason);
@@ -1494,6 +1571,7 @@ impl ReconnectManager {
         if let Some(signal) = &self.audio_reset {
             signal.request_reset();
         }
+        // 复用激活流程重新绑定写流。随后才清除断线标记，让心跳和界面恢复正常。
         let active = self.session.activate_connection(pending, video);
         *sh.last_heard.lock().unwrap() = Instant::now();
         sh.silent.store(false, Ordering::SeqCst);
@@ -1548,6 +1626,7 @@ fn shutdown_session(rt: &tokio::runtime::Runtime, session: &ViewerSession, windo
     if let Some(c) = &services.clipboard {
         c.disconnect();
     }
+    // 先读清楚退出原因，再置 quit。若次序反过来，主动关闭也会被判为后台退出。
     let voluntary = window.state.closed.load(Ordering::Acquire) && !sh.quit.load(Ordering::Acquire);
     sh.trace.record(|| tracing::info!(target: "shutdown", voluntary, "Window closed, stopping session services"));
     sh.user_exit.store(voluntary, Ordering::Release);
@@ -1555,25 +1634,36 @@ fn shutdown_session(rt: &tokio::runtime::Runtime, session: &ViewerSession, windo
     if let Some(gp) = sh.gamepad.lock().unwrap().take() {
         drop(gp);
     }
+    // 关闭队列唤醒正在等待新帧的渲染线程，再等待它退出，避免双方相互等待。
+    sh.trace.record(|| tracing::debug!(target: "shutdown", audio = services.player.is_some(), clipboard = services.clipboard.is_some(), "Closing frame queue"));
     session.frames.close();
     drop(services.audio_stop);
+    // 尽力通知主机释放按键，发送入队不保证对端已经处理。
     let _ = sh.ctrl.send(Msg::ReleaseAll);
-    let _ = window.render.join();
+    let joined = window.render.join().is_ok();
+    sh.trace.record(|| tracing::debug!(target: "shutdown", joined, "Render thread stopped"));
     if let Some(player) = services.player {
         let _ = rt.block_on(player);
+        sh.trace.record(|| tracing::debug!(target: "shutdown", "Audio player stopped"));
     }
     // 关闭分离窗口后从 Shared 取出最后一次使用的连接和端点。给待发送的控制消息留出时间，
     // 再按退出原因关闭连接，并释放本会话拥有的端点。
+    // 先停止父子窗口联动，再对仍存活的分屏发出关闭请求并限制等待时间。
     local().hub.close();
     window::close_all_detached(Duration::from_millis(1500));
+    // 在进入异步等待前复制句柄并释放锁，不能跨 await 持有共享状态的互斥锁。
+    sh.trace.record(|| tracing::debug!(target: "shutdown", "Detached window close wait finished"));
     let final_conn = sh.active_conn.lock().unwrap().clone();
     let final_ep = sh.active_ep.lock().unwrap().clone();
     rt.block_on(async {
+        // 留出短暂的发送时间；若对端已经关闭，保留先到的关闭原因。
         tokio::time::sleep(Duration::from_millis(100)).await;
         if final_conn.close_reason().is_none() {
             let (code, reason) = viewer_close(voluntary);
+            sh.trace.record(|| tracing::debug!(target: "shutdown", code, voluntary, "Closing QUIC connection"));
             final_conn.close(code.into(), reason);
         }
+        sh.trace.record(|| tracing::debug!(target: "shutdown", borrowed = final_ep.borrowed, "Releasing active endpoint lease"));
         final_ep.close_owned().await;
     });
     sh.trace.record(|| tracing::info!(target: "shutdown", borrowed = final_ep.borrowed, "Rendering and playback stopped, connection cleanup complete"));

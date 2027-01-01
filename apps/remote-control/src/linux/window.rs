@@ -249,6 +249,7 @@ pub fn fullscreen() -> bool {
 }
 
 pub fn toggle_fullscreen() {
+    crate::view::session_trace().record(|| tracing::info!(target: "window", fullscreen = !fullscreen(), "Fullscreen requested"));
     send_cmd(WinCmd::ToggleFullscreen);
 }
 

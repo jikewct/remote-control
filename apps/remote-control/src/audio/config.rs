@@ -352,6 +352,8 @@ impl AudioSession {
                     self.host_muted.store(s.choice.host_volume == 0, Ordering::Relaxed);
                     self.host_display_volume.store(s.choice.host_volume, Ordering::Relaxed);
                 }
+                crate::view::session_trace().record(|| tracing::info!(target: "audio", enabled = s.choice.enabled, channels = s.choice.channels,
+                    lossless = s.choice.lossless, max_rate_hz = s.choice.max_rate_hz, "Audio settings changed"));
                 log!("audio: {:?}", s.choice);
                 if let Err(e) = store(&self.prefs, &s.device, &s.choice, s.volume) {
                     log!("audio choice not saved: {e}");
@@ -378,6 +380,8 @@ impl AudioSession {
                 self.viewer_volume.store(s.volume, Ordering::Relaxed);
             }
             self.viewer_enabled.store(s.choice.enabled, Ordering::Relaxed);
+            crate::view::session_trace().record(|| tracing::info!(target: "audio", enabled = s.choice.enabled, volume = s.volume,
+                host_volume = s.choice.host_volume, "Audio settings changed"));
             log!("audio: {:?} vol={}%", s.choice, s.volume);
             if let Err(e) = store(&self.prefs, &s.device, &s.choice, s.volume) {
                 log!("audio choice not saved: {e}");
@@ -440,6 +444,8 @@ impl AudioSession {
                 s.volume = s.last_nonzero_vol.max(1);
                 self.viewer_volume.store(s.volume, Ordering::Relaxed);
             }
+            crate::view::session_trace().record(|| tracing::info!(target: "audio", enabled = s.choice.enabled, volume = s.volume,
+                host_volume = s.choice.host_volume, "Audio settings changed"));
             log!("audio: {:?} vol={}%", s.choice, s.volume);
             if let Err(e) = store(&self.prefs, &s.device, &s.choice, s.volume) {
                 log!("audio choice not saved: {e}");
@@ -594,6 +600,8 @@ impl AudioSession {
                     let _ = c.send(Msg::Audio(s.choice));
                 }
             }
+            crate::view::session_trace().record(|| tracing::info!(target: "audio", enabled = s.choice.enabled, volume = s.volume,
+                host_volume = s.choice.host_volume, "Audio settings changed"));
             log!("audio: {:?} vol={}%", s.choice, s.volume);
             if let Err(e) = store(&self.prefs, &s.device, &s.choice, s.volume) {
                 log!("audio choice not saved: {e}");

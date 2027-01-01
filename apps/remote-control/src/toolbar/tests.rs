@@ -36,6 +36,7 @@ fn test_state() -> State {
         monitor_menu: true,
         more_menu: false,
         more_privacy: false,
+        more_log: false,
         more_guide: false,
         more_mac_keys: false,
         mon_view: MonView::List,
@@ -524,6 +525,23 @@ fn more_menu_exposes_privacy_and_lock_on_disconnect() {
     // Back returns to level 1 More menu.
     assert_eq!(run_mon_action(&mut st, MonAction::MoreBackFromPrivacy), MonEffect::Refresh);
     assert!(!st.more_privacy);
+}
+
+#[test]
+fn more_menu_log_subview_offers_open_copy_and_back_for_both_host_types() {
+    let mut st = test_state();
+    let mut look = test_look();
+    for host_mac in [false, true] {
+        look.host_mac = host_mac;
+        assert_eq!(run_mon_action(&mut st, MonAction::MoreOpenLog), MonEffect::Refresh);
+        let layout = more_menu_layout(&|v| v, &st, &look, &PAL_DARK);
+        let hits = paint_hits(&layout, &st);
+        for action in [MonAction::OpenSessionLog, MonAction::CopySessionLogPath, MonAction::MoreBackFromLog] {
+            assert!(hits.iter().any(|(a, _)| *a == action));
+        }
+        assert_eq!(run_mon_action(&mut st, MonAction::MoreBackFromLog), MonEffect::Refresh);
+        assert!(!st.more_log);
+    }
 }
 
 #[test]

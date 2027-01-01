@@ -118,6 +118,7 @@ struct VdispCache {
 }
 
 pub struct QualitySession {
+    pub(crate) trace: std::sync::OnceLock<crate::view::ViewerTrace>,
     pub(crate) prefs: PathBuf,
     state: Mutex<Option<State>>,
     vdisp_cache: Mutex<Option<VdispCache>>,
@@ -135,6 +136,7 @@ impl QualitySession {
 
     fn empty_at(prefs: PathBuf, default_swap: bool) -> Self {
         Self {
+            trace: Default::default(),
             prefs,
             state: Mutex::new(None),
             vdisp_cache: Mutex::new(None),
@@ -670,6 +672,7 @@ pub fn restore_vdisplays(device: &str, read_only: bool) -> Vec<VdisplaySpec> {
     pref.remembered_vdisplays.into_iter().take(crate::proto::MAX_REMEMBERED_VDISPLAYS).collect()
 }
 
+#[track_caller]
 pub fn choose(f: impl FnOnce(&mut Choice)) {
     current().choose(f)
 }
@@ -678,9 +681,20 @@ pub fn line_used(relay_only: bool, save: bool) {
     current().line_used(relay_only, save)
 }
 
-fn send(s: &State) {
-    if let Some(c) = &s.ctrl {
-        let _ = c.send(Msg::Quality(s.choice.quality(s.screen)));
+fn resolution_label(res: Res) -> String {
+    match res { Res::Auto => "auto".into(), Res::Native => "native".into(), Res::Short(n) => format!("{n}p") }
+}
+
+fn auto_number(n: u16) -> String {
+    if n == 0 { "auto".into() } else { n.to_string() }
+}
+
+fn send(s: &State, trace: Option<&crate::view::ViewerTrace>, source: &'static str) {
+    let quality = s.choice.quality(s.screen);
+    let queued = s.ctrl.as_ref().is_some_and(|c| c.send(Msg::Quality(quality)).is_ok());
+    if let Some(trace) = trace {
+        trace.record(|| tracing::debug!(target: "quality", source, queued, resolution = %resolution_label(s.choice.res),
+            fps = quality.fps, auto_fps = quality.auto_fps, max_kbps = quality.kbps, sharp = quality.yuv444, "Picture settings updated"));
     }
 }
 
@@ -900,13 +914,38 @@ impl QualitySession {
 
     /// The menu changed the choice: keep it and tell the host, or for 线路 the
     /// connection.
+    #[track_caller]
     pub fn choose(&self, f: impl FnOnce(&mut Choice)) {
+        self.choose_from("user", f)
+    }
+
+    #[track_caller]
+    pub(crate) fn choose_from(&self, source: &'static str, f: impl FnOnce(&mut Choice)) {
         let mut g = self.state.lock().unwrap();
         let Some(s) = g.as_mut() else { return };
         let before = s.choice;
         f(&mut s.choice);
         if s.choice == before {
             return;
+        }
+        if let Some(trace) = self.trace.get() {
+            let caller = std::panic::Location::caller();
+            let after = s.choice;
+            trace.record(|| {
+                macro_rules! change {
+                    ($field:ident, $format:expr, $message:literal) => {
+                        if before.$field != after.$field {
+                            tracing::info!(target: "ui", viewer_caller = %crate::view::source_at(caller.file(), caller.line()),
+                                source, previous = %($format)(before.$field), current = %($format)(after.$field), $message);
+                        }
+                    };
+                }
+                change!(res, resolution_label, "Resolution changed");
+                change!(fps, |v: u8| auto_number(v.into()), "Frame rate changed");
+                change!(mbps, auto_number, "Bitrate changed (Mbps)");
+                change!(sharp, |v: bool| v, "Sharp mode changed");
+                change!(relay_only, |v: bool| if v { "relay_only" } else { "auto" }, "Connection mode changed");
+            });
         }
         log!("picture: {:?}", s.choice);
         if s.save
@@ -919,7 +958,7 @@ impl QualitySession {
                 let _ = l.send(s.choice.relay_only);
             }
         } else {
-            send(s);
+            send(s, self.trace.get(), source);
         }
     }
 
@@ -931,6 +970,9 @@ impl QualitySession {
         let Some(s) = g.as_mut() else { return };
         if s.choice.relay_only == relay_only {
             return;
+        }
+        if let Some(trace) = self.trace.get() {
+            trace.record(|| tracing::debug!(target: "route", previous_relay_only = s.choice.relay_only, relay_only, save, "Effective route changed"));
         }
         s.choice.relay_only = relay_only;
         if save
@@ -971,7 +1013,7 @@ impl QualitySession {
         s.screen = screen;
         if s.choice.quality(screen) != before {
             log!("picture: now on a {}x{} screen at {} Hz", screen.size.0, screen.size.1, screen.hz);
-            send(s);
+            send(s, self.trace.get(), "screen_change");
         }
     }
 
@@ -994,7 +1036,7 @@ impl QualitySession {
         s.choice.mbps = want.mbps;
         s.choice.sharp = want.sharp;
         log!("picture: the same as the other windows: {:?}", s.choice);
-        send(s);
+        send(s, self.trace.get(), "shared");
         true
     }
 

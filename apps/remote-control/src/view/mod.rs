@@ -58,7 +58,50 @@ mod decode;
 pub(crate) use decode::{ViewerGpuCache, warm_gpu_cache};
 mod session;
 mod session_trace;
-pub(crate) use session_trace::ViewerTrace;
+pub(crate) use session_trace::{ViewerTrace, source_at};
+
+pub(crate) fn session_trace() -> ViewerTrace {
+    crate::quality::current().trace.get().cloned().unwrap_or_default()
+}
+
+pub(crate) fn has_session_log() -> bool {
+    session_trace().path().is_some()
+}
+
+// 只打开当前窗口创建的文件。不能按设备名查找最新文件，同设备的多个分屏可能同时写日志。
+pub(crate) fn open_session_log() {
+    let trace = session_trace();
+    let Some(path) = trace.path().map(PathBuf::from) else { return };
+    std::thread::spawn(move || {
+        #[cfg(target_os = "macos")]
+        let result = std::process::Command::new("/usr/bin/open").arg("-t").arg(path).status();
+        #[cfg(windows)]
+        let result = std::process::Command::new("notepad.exe")
+            .arg(path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        #[cfg(target_os = "linux")]
+        let result = std::process::Command::new("xdg-open").arg(path).status();
+        // Windows 记事本可以在会话结束后继续运行，不能等待它退出或继承查看器的管道。
+        #[cfg(windows)]
+        let failed = result.is_err();
+        #[cfg(not(windows))]
+        let failed = !result.is_ok_and(|status| status.success());
+        if failed {
+            trace.record(|| tracing::warn!(target: "ui", "Failed to open session log"));
+        }
+    });
+}
+// 使用查看器本机的剪贴板。Windows 写入剪贴板时需要指定所属窗口。
+pub(crate) fn copy_session_log_path(#[cfg(windows)] owner: HWND) {
+    #[cfg(windows)]
+    session_trace().copy_path_with(|text| crate::clipboard::set_text(owner, text));
+    #[cfg(not(windows))]
+    session_trace().copy_path_with(crate::clipboard::set_text);
+}
+
 mod stats;
 
 pub(crate) use connection::DialPlan;
@@ -96,6 +139,9 @@ pub struct ViewArgs {
     /// Optional account device code for the viewer log. Never used for authorization or routing.
     #[arg(long, hide = true)]
     pub(crate) device_code: Option<String>,
+    /// Session log level (off, error, warn, info, debug, trace).
+    #[arg(long)]
+    pub(crate) viewer_log: Option<tracing::level_filters::LevelFilter>,
     /// Temporarily set the Windows desktop size; restore it on disconnect.
     #[arg(long, value_parser = ["1280x720", "1600x900", "1920x1080", "2560x1440", "3840x2160"], conflicts_with = "view_only")]
     desktop_resolution: Option<String>,
@@ -188,15 +234,19 @@ impl EmbeddedView {
 
     /// A standalone viewer owns the main thread and its own Tokio runtime.
     pub fn run(self, request: crate::embedded::NodeRequest) -> Result<()> {
+        // 该入口由 Runtime 提供节点请求回调，必须能定位同一设备身份，不能切换为原生独立模式。
         anyhow::ensure!(!self.args.standalone, "--standalone requires the native CLI");
         let key = self.key()?.to_owned();
         self.args.run_traced("runtime", |mut args, trace| {
             let started = Instant::now();
+            // 通过已核验身份的回调获取节点计划。设备码在上层已解析，此处发送的是端点 ID。
+            trace.record(|| tracing::debug!(target: "node", command = "dial", transport = "runtime_ipc", peer = %args.id.fmt_short(), "Requesting connection plan"));
             let reply = request(&format!("dial\t{}", args.id)).inspect_err(|e| trace.failure("node_request", e))?;
             let plan = parse_dial_reply(&reply).ok_or_else(|| anyhow!("local node did not return a route"))
                 .inspect_err(|e| trace.failure("dial_plan", e))?;
             trace.record(|| tracing::info!(target: "node", elapsed_ms = started.elapsed().as_millis(), "Received connection plan from local node"));
             args.apply_dial_plan(plan);
+            // 保存回调供后续刷新候选和分屏使用。独立查看器仍会创建自己的 Tokio 运行时。
             crate::embedded::set_viewer(key, request)?;
             crate::setup_process();
             run_with_trace(args, trace)
@@ -210,8 +260,9 @@ impl ViewArgs {
         let key = self.key.clone().unwrap_or_else(net::default_key_path);
         let name = self.name.clone().unwrap_or_default();
         let code = self.device_code.clone();
+        // 分屏也可能携带标准输入证明，优先识别父管道才能正确标记日志来源。
         let source = if self.popout_pipe { "popout" } else if self.proof_stdin { "lobby" } else { source };
-        ViewerTrace::run(&key, &name, code.as_deref(), self.id, source, |trace| run(self, trace))
+        ViewerTrace::run(&key, &name, code.as_deref(), self.id, source, self.viewer_log, |trace| run(self, trace))
     }
 
     // 合入节点候选时保留调用方更严格的限制，特别是显式指定的 --no-public。
@@ -242,6 +293,7 @@ impl ViewArgs {
             relay_only: false,
             name: Some(name),
             device_code: None,
+            viewer_log: None,
             desktop_resolution: None,
             mbps: None,
             fps: None,
@@ -502,8 +554,10 @@ impl Shared {
     }
 
     pub(super) fn on_first_frame(&self, idr: Option<Instant>) {
+        // 由各平台确认画面首次呈现后调用。先记录时间，再取锁读取当前连接，减少计时偏差。
         let shown_at = Instant::now();
         let conn = self.active_conn.lock().unwrap().clone();
+        // 建连时可能经中转，首帧时可能已迁移到直连。比较两个快照时不要直接推断发生了重拨。
         let (frame_path, _, frame_rtt_ms) = net::selected_path(&conn);
         let conn_to_frame_ms = shown_at.duration_since(self.startup.initial.connected_at).as_millis() as u64;
         let viewer_total_ms = shown_at.duration_since(self.startup.initial.t_start).as_millis() as u64;
@@ -670,6 +724,7 @@ fn desktop_hello(
 
 /// What a window popped out of this one needs to start a session of its own.
 struct DetachSpec {
+    viewer_log: Option<tracing::level_filters::LevelFilter>,
     device: String,
     device_code: Option<String>,
     key: PathBuf,
@@ -728,6 +783,7 @@ pub(crate) struct LobbyLaunch {
 #[cfg(windows)]
 pub(crate) fn run_lobby(a: ViewArgs, launch: LobbyLaunch, trace: ViewerTrace) -> Result<()> {
     anyhow::ensure!(!a.proof_stdin && !a.private_display && !a.popout_pipe, "stdin options require a standalone viewer");
+    // 大厅已准备节点、注册回调和运行时，不重复走独立进程的设置加载和节点发现。
     connection::run_lobby_viewer(&a, launch, trace)
 }
 
@@ -993,6 +1049,7 @@ fn detach_in(display: &str, label: &str, private_grant: Option<&str>, cancelled:
     if spec.read_only || !window::input() {
         args.push("--view-only".into());
     }
+    // 有签发者时，为新的分屏会话重新申请证明，不能复用主窗口的会话私钥。
     let signed = spec.lobby_issuer.map(|issuer| lobby_popout(spec.clone(), issuer)).transpose()?;
     let (addr, via, relay, no_public) = match &signed {
         Some((plan, _, _)) => {
@@ -1024,6 +1081,9 @@ fn detach_in(display: &str, label: &str, private_grant: Option<&str>, cancelled:
         args.extend(["--hevc-caps".into(), normalize_hevc_caps(*caps.borrow()).to_string()]);
     }
     log!("a window for {title} ({label}): {}", args.join(" "));
+    if let Some(level) = spec.viewer_log {
+        args.push(format!("--viewer-log={level}"));
+    }
     if let Some(code) = &spec.device_code {
         args.push(format!("--device-code={code}"));
     }
@@ -1104,10 +1164,12 @@ async fn while_open<F: std::future::Future>(conn: Option<&Connection>, f: F) -> 
 }
 
 pub fn run(args: ViewArgs) -> Result<()> {
+    // 原生 CLI 和普通大厅子进程从这里进入。日志来源还会按父管道及证明参数细分。
     args.run_traced("cli", run_with_trace)
 }
 
 fn run_with_trace(a: ViewArgs, trace: ViewerTrace) -> Result<()> {
+    // 在创建窗口和任务前加载只读偏好，确保语言、主题、快捷键来自同一个数据目录。
     let key = a.key.clone().unwrap_or_else(net::default_key_path);
     let prefs = crate::store::Settings::load_read_only(&crate::store::settings_path(&key))
         .inspect_err(|e| trace.failure("settings", e))?;
@@ -1120,6 +1182,7 @@ fn run_with_trace(a: ViewArgs, trace: ViewerTrace) -> Result<()> {
     window::init_hotkeys(&key);
     #[cfg(not(windows))]
     crate::quality::start(&a.id.to_string(), a.fps, a.mbps, !cfg!(target_os = "macos") || prefs.cmd_as_ctrl);
+    // 同步等待查看器退出。外层进程使用标准输出识别失败，独立日志不能替代这条状态协议。
     let r = run_process_viewer(a, trace);
     if let Err(e) = &r {
         println!("@status failed\t{e:#}");

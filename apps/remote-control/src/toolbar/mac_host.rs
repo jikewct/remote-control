@@ -70,6 +70,9 @@ pub(super) fn more_menu_layout_with_dc(
         items.push((ActionIconKind::ForceQuit, tr("强制退出应用", "Force Quit"), Some(force_quit_hint(look.swap_ctrl_cmd)), MonAction::MoreSendSas));
     }
     items.push((ActionIconKind::Terminal, tr("打开远程终端", "Open remote terminal"), Some("zsh"), MonAction::MoreTerminal));
+    if crate::view::has_session_log() {
+        items.push((ActionIconKind::Guide, tr("日志", "Log"), Some("›"), MonAction::MoreOpenLog));
+    }
     items.push((ActionIconKind::Guide, tr("使用指南", "User guide"), Some(tr("按键对应 ›", "Key map ›")), MonAction::MoreOpenGuide));
 
     let is_detached = window::detached();
