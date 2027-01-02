@@ -1,7 +1,9 @@
-use super::*;
-use super::connect::watch_public_pause;
-use super::stats::hint_text;
-pub(super) use rc_viewer::control::encode_stamped_batch;
+use crate::viewer_node::{
+    Arc, Connection, CtrlTx, Endpoint, FrameQueue, HashSet, Instant, MonitorDesc, Msg, Mutex, Ordering, RecvStream,
+    Shared, clear_private_popout, local, log, mpsc, now_us, popout_picture_wait, publish_popout_scope, read_msg, status,
+    toolbar, tr, watch, window,
+};
+use crate::viewer_node::{network::watch_public_pause, video::hint_text};
 
 /// 按稳定标识在最新显示器列表中查找固定目标，屏幕次序变化不影响结果。
 fn still_there(list: &[crate::proto::MonitorDesc], pinned: &str) -> bool {
@@ -107,7 +109,7 @@ impl AutoUnlock {
 
 // 显示器列表可能先于本轮控制写流的选定到达。
 // 暂存本轮连接的分辨率、缩放偏好和解锁状态，避免在控制写流绑定前发送请求。
-pub(super) struct DpiRestore {
+pub(in crate::viewer_node) struct DpiRestore {
     // 待发送的桌面尺寸请求，消费后不因重复 Info 再次发送。
     desktop_resolution: Option<(u16, u16)>,
     // 未知、支持和不支持三种状态，未知时等待主机声明。
@@ -166,7 +168,7 @@ impl DpiRestore {
     }
 
     // 标记写流已绑定，补发尺寸和早期显示配置，并结合 hint 检查是否需要解锁。
-    pub(super) fn connected(&mut self, ctrl: &CtrlTx, #[cfg_attr(not(win_mac_desktop), allow(unused_variables))] hint: u8) {
+    pub(in crate::viewer_node) fn connected(&mut self, ctrl: &CtrlTx, #[cfg_attr(not(win_mac_desktop), allow(unused_variables))] hint: u8) {
         self.resolution_connected = true;
         self.request_desktop_resolution(ctrl);
         if let Some(early) = self.early.take() { self.observe(&early, ctrl); }
@@ -178,7 +180,7 @@ impl DpiRestore {
 
 // 将 recv 的控制读取和可选暂停探测加入 tasks，由 rt 驱动；sh 与 frames 关联当前窗口。
 // clip 暂存剪贴板，info_tx 通知握手，pause_route 控制探路，input 限制交互；返回本轮锁键能力和显示恢复状态。
-pub(super) fn spawn_ctrl_read(
+pub(in crate::viewer_node) fn spawn_ctrl_read(
     tasks: &mut tokio::task::JoinSet<()>,
     rt: &tokio::runtime::Handle,
     sh: Arc<Shared>,
@@ -449,29 +451,4 @@ pub(super) fn spawn_ctrl_read(
         }
     }), rt);
     (lock_keys, dpi)
-}
-
-
-// 原地压缩可合并的输入。滚轮仅合并同向且数值可安全相加的事件。
-pub(super) fn coalesce_ctrl(batch: &mut Vec<StampedMsg>) {
-    use rc_viewer::control::{InputCoalescer, WheelPolicy};
-    InputCoalescer(WheelPolicy::SameDirectionChecked).compact(batch);
-}
-
-// 换流时只延续可重复应用的配置。旧输入、解锁、剪贴板通知、屏幕操作等不得跨连接重放。
-// 本轮绑定前生成的分辨率和 DPI 设置也会经过这里，关键帧请求走连接专属队列。
-// 排空 ctrl_rx 并重建 kept，只保留白名单内可在新连接重复应用的设置。
-pub(super) fn drain_stale_inputs_for_reconnect(
-    ctrl_rx: &mut mpsc::UnboundedReceiver<StampedMsg>,
-    kept: &mut Vec<StampedMsg>,
-) {
-    kept.clear();
-    while let Ok(item) = ctrl_rx.try_recv() {
-        if matches!(item.msg,
-            Msg::Quality(_) | Msg::Audio(_) | Msg::Throttle { .. } | Msg::SetCodec { .. }
-            | Msg::SetDesktopResolution { .. } | Msg::SetMonitorDpi { .. } | Msg::SetLockOnDisconnect { .. }
-        ) {
-            kept.push(item);
-        }
-    }
 }

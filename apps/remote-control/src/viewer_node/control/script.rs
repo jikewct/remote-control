@@ -1,5 +1,5 @@
 //! 验证脚本和原生工具栏共用输入队列、画质、音频和选屏接口。
-use super::*;
+use crate::viewer_node::{CtrlTx, Duration, FrameQueue, Msg, PathBuf, SessionMetrics, Shared, log, window};
 
 /// 向 ctrl 发送多个归一化坐标，读取 metrics 中的实际落点并记录最大误差，不产生用户输入文本。
 async fn run_probe(ctrl: &CtrlTx, metrics: &SessionMetrics) {
@@ -35,7 +35,7 @@ async fn run_probe(ctrl: &CtrlTx, metrics: &SessionMetrics) {
 }
 
 /// 轮询 path 的新增完整行，使用 sh 分发控制并通过 frames 唤醒渲染；会话停止后结束。
-pub(super) async fn script_loop(sh: &Shared, frames: &FrameQueue, path: &std::path::Path) {
+pub(in crate::viewer_node) async fn script_loop(sh: &Shared, frames: &FrameQueue, path: &std::path::Path) {
     let mut done = 0usize;
     while !sh.lifecycle.is_stopping() {
         tokio::time::sleep(Duration::from_millis(100)).await;

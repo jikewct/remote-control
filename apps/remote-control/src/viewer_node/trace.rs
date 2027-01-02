@@ -305,3 +305,50 @@ impl Drop for ViewerLog {
         crate::stats::LOG_STDERR.store(self.previous_stderr, Ordering::Relaxed);
     }
 }
+
+// 从当前画质会话取日志句柄；没有启用文件日志时返回空句柄。
+pub(crate) fn session_trace() -> ViewerTrace {
+    crate::quality::current().trace.get().cloned().unwrap_or_default()
+}
+
+// 仅判断本次会话是否有日志路径，不打开文件。
+pub(crate) fn has_session_log() -> bool {
+    session_trace().path().is_some()
+}
+
+// 只打开当前窗口创建的文件。不能按设备名查找最新文件，同设备的多个分屏可能同时写日志。
+// 在后台调用本机查看器打开当前日志；无法启动时记警告，不中断远程会话。
+pub(crate) fn open_session_log() {
+    let trace = session_trace();
+    let Some(path) = trace.path().map(PathBuf::from) else { return };
+    std::thread::spawn(move || {
+        #[cfg(target_os = "macos")]
+        let result = std::process::Command::new("/usr/bin/open").arg("-t").arg(path).status();
+        #[cfg(windows)]
+        let result = std::process::Command::new("notepad.exe")
+            .arg(path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        #[cfg(target_os = "linux")]
+        let result = std::process::Command::new("xdg-open").arg(path).status();
+        // Windows 记事本可以在会话结束后继续运行，不能等待它退出或继承查看器的管道。
+        #[cfg(windows)]
+        let failed = result.is_err();
+        #[cfg(not(windows))]
+        let failed = !result.is_ok_and(|status| status.success());
+        if failed {
+            trace.record(|| tracing::warn!(target: "ui", "Failed to open session log"));
+        }
+    });
+}
+
+// 使用查看器本机的剪贴板。Windows 写入剪贴板时需要指定所属窗口。
+// 把日志路径交给平台剪贴板，Windows 的 owner 是剪贴板所有者窗口。
+pub(crate) fn copy_session_log_path(#[cfg(windows)] owner: HWND) {
+    #[cfg(windows)]
+    session_trace().copy_path_with(|text| crate::clipboard::set_text(owner, text));
+    #[cfg(not(windows))]
+    session_trace().copy_path_with(crate::clipboard::set_text);
+}

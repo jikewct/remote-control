@@ -1,125 +1,13 @@
-use super::*;
-use super::session::{privacy_rebind, rejoin_for};
+use crate::viewer_node::{
+    Arc, Connection, Duration, FirstFrameMetrics, Instant, Mutex, NodeRequest, Ordering, PathBuf, Result, RxCounters,
+    Shared, SocketAddr, ViewerOptions, WindowState, bail, format_rtt_wire, is_en, log, net, network, path_kind_code,
+    percentile, route_status, toolbar, window,
+};
+use crate::viewer_node::video::hint_text;
+use crate::viewer_node::network::{privacy_rebind, rejoin_for};
 
 /// 安全注意序列请求失败的提示保留时长，不永久占用主机状态区域。
 const NO_SAS_SHOWN: Duration = Duration::from_secs(6);
-
-/// 根据主机提示码返回工具栏标题与说明行；没有对应提示时返回 None。
-pub(super) fn hint_text(what: u8) -> Option<(&'static str, Vec<(String, String)>)> {
-    use crate::proto::{
-        HINT_ELEVATED, HINT_LOCKED, HINT_MAC_PERMISSION, HINT_NO_DISPLAY, HINT_NO_SAS, HINT_RDP, HINT_UAC,
-    };
-    let row = |k: &str, v: &str| (k.to_string(), v.to_string());
-    Some(match what {
-        HINT_RDP => (
-            tr("对方正被 Windows 远程桌面 (RDP) 占用", "Remote PC is in a Windows Remote Desktop (RDP) session"),
-            vec![
-                row(
-                    tr("原因", "Reason"),
-                    tr(
-                        "Windows RDP 会将图形桌面从控制台移走，无法直接采集画面",
-                        "Windows RDP detaches the console graphics session, preventing screen capture",
-                    ),
-                ),
-                row(
-                    tr("恢复", "Resume"),
-                    tr(
-                        "断开 Windows 远程桌面 (RDP) 后，画面会自动恢复",
-                        "Disconnect the Windows RDP session and the display will return automatically",
-                    ),
-                ),
-            ],
-        ),
-        HINT_MAC_PERMISSION => (
-            tr("对方的 Mac 还没允许录制屏幕", "The remote Mac has not allowed screen recording yet"),
-            vec![
-                row(
-                    tr("对方操作", "On the Mac"),
-                    tr(
-                        "系统设置 › 隐私与安全性 › 录屏与系统录音，打开 Remote Control，再重新打开它",
-                        "System Settings › Privacy & Security › Screen & System Audio Recording: turn on Remote Control, then reopen it",
-                    ),
-                ),
-                row(
-                    tr("键鼠", "Input"),
-                    tr("同一页的「辅助功能」也要打开 Remote Control", "Also turn it on under Accessibility on the same page"),
-                ),
-            ],
-        ),
-        HINT_NO_DISPLAY => (
-            tr("对方没有可用的屏幕", "No display available on remote PC"),
-            vec![
-                row(
-                    tr("原因", "Reason"),
-                    tr("屏幕未开启、显示器未连接或笔记本合上了盖子", "Display is off/disconnected, or laptop lid is closed"),
-                ),
-                row(
-                    tr("画面", "Display"),
-                    tr("唤醒屏幕、接上显示器或打开盖子后自动回来", "Will return automatically when a display becomes active"),
-                ),
-            ],
-        ),
-        HINT_UAC => (
-            tr(
-                "对方屏幕上有管理员确认，请对方在自己电脑上核对并操作",
-                "UAC prompt on remote PC — ask them to review and respond on their screen",
-            ),
-            vec![
-                row(
-                    tr("画面", "Display"),
-                    tr("对方处理完后自动回来", "Will return automatically once handled"),
-                ),
-                row(
-                    tr("以后", "Tip"),
-                    tr(
-                        "对方装上后台服务，就能远程点管理员确认",
-                        "Install the background service on remote PC to interact with UAC",
-                    ),
-                ),
-            ],
-        ),
-        HINT_LOCKED => (
-            tr("对方已锁屏或正在显示屏保", "Remote screen is locked or showing a screensaver"),
-            vec![row(
-                tr("恢复", "Resume"),
-                tr(
-                    "请对方在自己的电脑上退出屏保；如系统提示，请先解锁",
-                    "Ask someone at the remote computer to dismiss the screensaver or unlock the screen if prompted",
-                ),
-            )],
-        ),
-        HINT_NO_SAS => (
-            tr("Ctrl+Alt+Del 没发过去", "Could not send Ctrl+Alt+Del"),
-            vec![row(
-                tr("原因", "Reason"),
-                tr(
-                    "对方未安装或未运行 Windows 后台服务，无法远程发送 Ctrl+Alt+Del",
-                    "Windows background service is not installed or not running on the remote PC",
-                ),
-            )],
-        ),
-        HINT_ELEVATED => (
-            tr("当前焦点为管理员窗口，无法远程操作", "Focused window requires administrator privileges"),
-            vec![
-                row(
-                    tr("原因", "Reason"),
-                    tr(
-                        "被控端未安装后台服务，Windows 拦截了向管理员窗口的键鼠输入",
-                        "Remote PC has no background service, so Windows blocks input to elevated windows",
-                    ),
-                ),
-                row(
-                    tr("解决", "Fix"),
-                    tr(
-                        "在被控端安装后台服务，或切换回普通窗口即可恢复控制",
-                        "Install the background service on the remote PC, or switch back to a normal window",
-                    ),
-                ),
-            ],
-        ),
-        _ => return None,
-    })
-}
 
 const CSV_HEADER: &str = "t_s,fps,mbps,rate_mbps,path,path_rtt_ms,frame_rtt_p50_ms,frame_rtt_p95_ms,host_p50_ms,host_p95_ms,encode_p50_ms,decode_p50_ms,local_p50_ms,local_p95_ms,total_est_ms,input_p50_ms,input_p95_ms,skipped_pct,size_p50_pct,size_max_pct,key_requests,lost,decode_errors,recovered,failed,sim_dropped,fec_pct,max_gap_ms,resend_asked,resend_saved,session_epoch,window_ms,state,host_sample_seq,rx_shard_B,assembled_frames,ready_frames,picture_age_ms";
 
@@ -282,7 +170,7 @@ fn stats_panel(
 
 // 所有平台将统计写入 stderr，stdout 留给 Runtime 状态协议。
 // 统计任务从启动参数复制的独立配置，无需长期借用 ViewerOptions。
-pub(super) struct StatsOptions {
+pub(in crate::viewer_node) struct StatsOptions {
     // 启用时按周期追加采样行，已有文件不重复写列名。
     csv: Option<PathBuf>,
     // 自动关闭时限，未设置时由窗口生命周期控制退出。
@@ -291,7 +179,7 @@ pub(super) struct StatsOptions {
 
 impl StatsOptions {
     // 仅提取统计文件和运行时限，其他连接参数留在启动对象内。
-    pub(super) fn new(args: &ViewerOptions) -> Self {
+    pub(in crate::viewer_node) fn new(args: &ViewerOptions) -> Self {
         Self {
             csv: args.csv.clone(),
             seconds: args.seconds,
@@ -301,7 +189,7 @@ impl StatsOptions {
 
 // 从 sh、wstate、counters 采集会话、窗口和接收信息，使用 encoder 标记数据来源。
 // 按 options 更新工具栏、写入可选 CSV 并处理自动退出，文件操作错误返回给统计任务。
-pub(super) async fn stats_loop(
+pub(in crate::viewer_node) async fn stats_loop(
     sh: Arc<Shared>,
     wstate: Arc<WindowState>,
     counters: Arc<Mutex<RxCounters>>,
@@ -391,7 +279,7 @@ pub(super) async fn stats_loop(
             if let Some((previous, _)) = last_reported_route {
                 sh.context.trace.record(|| tracing::info!(target: "route", previous = path_kind_code(previous),
                     current = path_kind_code(path), rtt_ms = %format_rtt_wire(path, path_rtt), "Connection route changed"));
-                connect::log_selected_route(&sh.context.trace, &conn);
+                network::log_selected_route(&sh.context.trace, &conn);
             }
             last_path = path_addr;
         }

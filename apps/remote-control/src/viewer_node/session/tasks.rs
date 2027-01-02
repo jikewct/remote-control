@@ -1,10 +1,13 @@
-use super::connection::ConnectionHandle;
-use super::*;
+use super::{SessionHandle, Shared};
+use crate::viewer_node::control::script_loop;
+use crate::viewer_node::metrics::{StatsOptions, stats_loop};
+use crate::viewer_node::network::{ConnectionHandle, ConnectionManager};
+use crate::viewer_node::{Arc, Duration, Endpoint, Msg, Ordering, PathBuf, Result, WindowState, log, now_us, watch, window as platform_window};
 use tokio::task::JoinSet;
 
 /// 启动参数只消费一次，进入窗口循环后只保留任务句柄。
 // 这些数据只参与任务创建。启动后会话以 SessionTasks 替换本对象，不再保留第二套启动入口。
-pub(in super::super) struct SessionStart {
+pub(in crate::viewer_node) struct SessionStart {
     // 唯一拥有活动线路的任务主体，启动后仅保留控制句柄。
     pub(super) manager: ConnectionManager,
     // 父进程存活状态的接收端。
@@ -55,7 +58,7 @@ impl SessionTasks {
 // 等待父进程停止请求或发送端消失，然后请求平台关窗。
 async fn watch_parent(mut stop: watch::Receiver<bool>) {
     let _ = stop.wait_for(|v| *v).await;
-    window::close();
+    platform_window::close();
 }
 
 // 定时发送携带本地时间的 Ping，线路恢复期间暂停发送，窗口停止时退出。

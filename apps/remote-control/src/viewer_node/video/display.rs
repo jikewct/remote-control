@@ -1,47 +1,51 @@
-use super::*;
+use crate::viewer_node::{
+    Arc, AtomicBool, AtomicU64, AtomicU8, Duration, Instant, Mutex, Ordering, PathBuf, Result, SocketAddr,
+    ViewerCommand, anyhow, bail, log, tr, window,
+};
+
 /// 主窗口为独立分屏进程保留的启动参数。每个子进程自行建立连接，不传递现有 QUIC 句柄。
-pub(super) struct DetachSpec {
+pub(in crate::viewer_node) struct DetachSpec {
     // 由 Runtime 提供的子进程命令构造函数。
-    pub(super) viewer_command: ViewerCommand,
+    pub(in crate::viewer_node) viewer_command: ViewerCommand,
     // 需要子窗口继承的诊断级别。
-    pub(super) viewer_log: Option<tracing::level_filters::LevelFilter>,
+    pub(in crate::viewer_node) viewer_log: Option<tracing::level_filters::LevelFilter>,
     // 远端设备的端点字符串。
-    pub(super) device: String,
+    pub(in crate::viewer_node) device: String,
     // 仅供日志区分设备的可选设备码。
-    pub(super) device_code: Option<String>,
+    pub(in crate::viewer_node) device_code: Option<String>,
     // 子窗口读取的本机身份文件路径。
-    pub(super) key: PathBuf,
+    pub(in crate::viewer_node) key: PathBuf,
     // 继承的显式直连地址。
-    pub(super) addr: Vec<SocketAddr>,
+    pub(in crate::viewer_node) addr: Vec<SocketAddr>,
     // 分屏不得放宽父窗口的公共中转限制。
-    pub(super) no_public: bool,
+    pub(in crate::viewer_node) no_public: bool,
     // 创建分屏时还会核对窗口当前的输入许可。
-    pub(super) read_only: bool,
+    pub(in crate::viewer_node) read_only: bool,
 }
 
 #[derive(Default)]
 // 以窗口实例为单位保存分屏、授权和快捷操作状态，生命周期长于单条网络连接。
 pub(crate) struct ViewLocal {
     // 主窗口注册一次的分屏启动模板。
-    pub(super) spec: std::sync::OnceLock<Arc<DetachSpec>>,
+    pub(in crate::viewer_node) spec: std::sync::OnceLock<Arc<DetachSpec>>,
     // 当前正在启动的显示器标识，用于拦截连续点击。
-    pub(super) opening: Mutex<Vec<String>>,
+    pub(in crate::viewer_node) opening: Mutex<Vec<String>>,
     // 远端能力及当前状态是否允许打开分屏。
-    pub(super) popouts: AtomicBool,
+    pub(in crate::viewer_node) popouts: AtomicBool,
     // 私有显示切换相关的共享标记。
     pub(crate) private_switch: AtomicBool,
     // 当前活动控制写流确认支持的锁定键掩码。
     pub(crate) lock_keys_supported: AtomicU8,
     // 子窗口下一次私有握手使用的授权。
-    pub(super) child_grant: Mutex<Option<String>>,
+    pub(in crate::viewer_node) child_grant: Mutex<Option<String>>,
     // 私有分屏启动请求的版本，失效后不能继续建窗。
-    pub(super) private_epoch: AtomicU64,
+    pub(in crate::viewer_node) private_epoch: AtomicU64,
     // 偶数允许呈现，奇数表示暂停，变化后旧画面必须作废。
-    pub(super) picture_epoch: AtomicU64,
+    pub(in crate::viewer_node) picture_epoch: AtomicU64,
     // 让授权变更与最终像素使用串行，避免检查后又被撤销。
-    pub(super) present: Mutex<()>,
+    pub(in crate::viewer_node) present: Mutex<()>,
     // 主窗口向已注册子进程发布显示范围和授权。
-    pub(super) hub: crate::popout_link::ParentHub,
+    pub(in crate::viewer_node) hub: crate::popout_link::ParentHub,
     // 当前设备对应的终端启动回调。
     pub(crate) terminal: std::sync::OnceLock<Box<dyn Fn() -> Result<()> + Send + Sync>>,
 }
@@ -111,7 +115,7 @@ pub fn detach_display(display: String, label: String, private_intent: bool) {
 
 
 // 由主窗口发布当前可分离的屏幕范围，confirmed 标记本轮是否已确认，分屏不向下重复发布。
-pub(super) fn publish_popout_scope(confirmed: bool) {
+pub(in crate::viewer_node) fn publish_popout_scope(confirmed: bool) {
     use crate::popout_link::{Mode, Scope};
     if window::detached() { return; }
     let (selected, monitors) = window::monitors_list();
@@ -127,7 +131,7 @@ pub(super) fn publish_popout_scope(confirmed: bool) {
 }
 
 // 推进隐私版本，使所有尚未完成的旧启动操作在下一次检查时失效。
-pub(super) fn clear_private_popout() {
+pub(in crate::viewer_node) fn clear_private_popout() {
     local().private_epoch.fetch_add(1, Ordering::Release);
 }
 
@@ -333,7 +337,7 @@ pub(crate) fn popout_picture_wait(waiting: bool) {
 // 仅在解码前检查还不够，呈现可能等待，窗口缩放也会复用缓存图像。
 #[cfg(any(windows, target_os = "macos", test))]
 // 仅当分屏未被暂停且 epoch 仍匹配时执行最终消费 f，返回其结果；旧授权对应的画面返回 None。
-pub(super) fn with_current_picture<T>(detached: bool, epoch: u64, f: impl FnOnce() -> T) -> Option<T> {
+pub(in crate::viewer_node) fn with_current_picture<T>(detached: bool, epoch: u64, f: impl FnOnce() -> T) -> Option<T> {
     let state = local();
     let _guard = detached.then(|| state.present.lock().unwrap());
     (!detached || (epoch & 1 == 0 && local().picture_epoch.load(Ordering::Acquire) == epoch)).then(f)
@@ -349,4 +353,17 @@ pub(crate) fn with_present_epoch(f: impl FnOnce(u64)) {
     let state = local();
     let _guard = state.present.lock().unwrap();
     f(state.picture_epoch.load(Ordering::Acquire));
+}
+
+// 返回当前语言下无法开始采集的提示，供私有分屏失败路径使用。
+pub(in crate::viewer_node) fn capture_unavailable_text() -> &'static str {
+    tr(
+        "已找到指定的虚拟屏，但被控端未能开始抓取这块屏的画面",
+        "The requested virtual display was found, but the host could not start capturing it",
+    )
+}
+
+// 返回采集已开始但随后中断的提示，与首次不可用分开处理。
+pub(in crate::viewer_node) fn capture_interrupted_text() -> &'static str {
+    tr("被控端对这块虚拟屏的画面采集已中断", "The host stopped capturing the requested virtual display")
 }

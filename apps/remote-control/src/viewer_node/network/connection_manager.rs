@@ -1,4 +1,75 @@
+//! 每个窗口启动一个连接管理任务。事件循环串行处理关窗、切线和重连。
+
 use super::*;
+use crate::viewer_node::control::{BindError, BindingCommit};
+use crate::viewer_node::session::{PlaybackSignal, SessionHandle};
+
+// 后台任务独占线路和事件接收端。窗口线程只通过 Shared 查询当前连接，不直接替换线路。
+// 每个窗口只有一个连接管理器。串行处理线路变更，避免切线、断线恢复同时替换当前连接。
+pub(in crate::viewer_node) struct ConnectionManager {
+    // 只有管理器能改变连接状态和编码切换序号。
+    connection: ConnectionState,
+    codec_epoch: u32,
+    // 跨重连保留的会话句柄和窗口资源。
+    session: SessionHandle,
+    window: WindowBindings,
+    // 可替换的网络端点、线路策略和事件接收端。
+    route: Route,
+    events: SessionEvents,
+}
+
+// 窗口就绪后一次性交给管理器。切线时窗口继续存在，剪贴板和音频复用原服务。
+pub(in crate::viewer_node) struct WindowBindings {
+    // 关窗后停止重试，不再向窗口发布新连接。
+    pub(in crate::viewer_node) state: Arc<WindowState>,
+    // 已处理的父窗口授权版本，旧授权不得重复使用。
+    pub(in crate::viewer_node) bound_scope: u64,
+    // 仅受父窗口管理的分屏允许按授权重新加入。
+    pub(in crate::viewer_node) paired_child: bool,
+    // 每条线路激活时重新绑定，分屏和只读窗口通常没有此服务。
+    pub(in crate::viewer_node) clipboard: Option<crate::clipsync::ViewerClipboard>,
+    // 重连时通知播放器清除旧音频，不为每次重连创建播放器。
+    pub(in crate::viewer_node) audio_reset: Option<Arc<PlaybackSignal>>,
+}
+
+// 首次握手读取能力快照，之后由连接管理器独占两个接收端，避免其他任务消费切线请求。
+pub(in crate::viewer_node) struct SessionEvents {
+    // 当前可声明的解码能力；渲染降级时通知管理器。
+    pub(in crate::viewer_node) hello_caps: watch::Receiver<u8>,
+    // 用户线路选择，布尔值表示是否强制中转。
+    pub(in crate::viewer_node) line_rx: mpsc::UnboundedReceiver<bool>,
+}
+
+/// 窗口只发停止请求。线路归管理任务独占，停止完成后交回最后一个端点。
+// 该句柄不提供直接换流能力，停止时只能消费一次。
+pub(in crate::viewer_node) struct ConnectionHandle {
+    // 一次性停止请求，管理器在事件等待和重拨阶段均监听。
+    shutdown: tokio::sync::oneshot::Sender<()>,
+    // 等待后台任务结束并取回它最后使用的端点。
+    task: tokio::task::JoinHandle<Endpoint>,
+}
+
+impl ConnectionHandle {
+    // 消费唯一控制句柄，先请求停止，再等待端点交还；任务异常通过 Result 传回会话。
+    pub(in crate::viewer_node) async fn stop(self) -> Result<Endpoint> {
+        let _ = self.shutdown.send(());
+        Ok(self.task.await?)
+    }
+}
+
+// 事件等待只识别原因，具体的释放、恢复及通知由对应处理函数执行。
+enum ConnectionEvent {
+    // QUIC 关闭原因，后续据此区分拒绝、服务交接和意外断线。
+    Disconnected(ConnectionError),
+    // 用户要求改变线路，true 表示仅中转。
+    SwitchRoute(bool),
+    // 解码器可继续支持的协议位掩码。
+    Capabilities(u8),
+    // 主机仍有活动，但在允许的等待期内没有收到完整帧。
+    FirstFrameTimeout,
+    // 会话要求停止或处理结束后没有可监听的连接。
+    Shutdown,
+}
 
 // 区分可重试的传输错误、主机明确拒绝和本地退出，避免把这些情况都显示为超时。
 // 单轮尝试的失败分类。只有临时失败可以直接进入下一轮，明确拒绝必须先按协议解释。
@@ -18,7 +89,7 @@ enum ReconnectFailure {
 // 读写资源和授权版本属于同一次握手，只能一起提交或一起放弃。
 struct EstablishedConnection {
     pending: PendingConnection,
-    commit: writer::BindingCommit,
+    commit: BindingCommit,
     scope: Option<u64>,
 }
 
@@ -44,16 +115,167 @@ impl Drop for ReconnectCandidate<'_> {
 }
 
 impl ConnectionManager {
+    // 首次握手和窗口接入均成功后才创建管理器。初始连接已激活，后续替换只能由事件循环完成。
+    pub(in crate::viewer_node) fn new(
+        active: ActiveConnection,
+        route: Route,
+        events: SessionEvents,
+        session: SessionHandle,
+        window: WindowBindings,
+    ) -> Self {
+        Self { connection: ConnectionState::Connected(active), codec_epoch: 0, session, window, route, events }
+    }
+
+    // 把管理器整体移入 rt，只向窗口侧返回停止和等待所需的句柄。
+    pub(in crate::viewer_node) fn start(self, rt: &tokio::runtime::Handle) -> ConnectionHandle {
+        let (shutdown, stop) = tokio::sync::oneshot::channel();
+        let task = rt.spawn(crate::session_log::task(self.run(stop)));
+        ConnectionHandle { shutdown, task }
+    }
+
+    // 管理主线。stop 可以打断当前等待或重拨，循环结束后返回最终端点供会话发送关闭通知。
+    async fn run(mut self, mut stop: tokio::sync::oneshot::Receiver<()>) -> Endpoint {
+        loop {
+            // 每次只处理一个事件，处理完成后重新读取活动连接，避免继续监听被替换的旧连接。
+            let event = self.wait_for_event(&mut stop).await;
+            match event {
+                ConnectionEvent::Disconnected(reason) => self.on_disconnected(reason, &mut stop).await,
+                ConnectionEvent::SwitchRoute(relay_only) => self.on_switch_route(relay_only, &mut stop).await,
+                ConnectionEvent::Capabilities(caps) => self.on_capabilities(caps),
+                // 首帧超时会关闭窗口，提示结束后无需再把本地关闭解释成断线。
+                ConnectionEvent::FirstFrameTimeout => {
+                    self.on_first_frame_timeout(&mut stop).await;
+                    break;
+                }
+                ConnectionEvent::Shutdown => break,
+            }
+        }
+        self.after_connection().await
+    }
+
+    // 从当前活动连接和事件通道选出一个待处理事件；恢复未成功时直接结束循环。
+    async fn wait_for_event(&mut self, stop: &mut tokio::sync::oneshot::Receiver<()>) -> ConnectionEvent {
+        let ConnectionState::Connected(active) = &mut self.connection else {
+            return ConnectionEvent::Shutdown;
+        };
+        let mut tick = tokio::time::interval(Duration::from_millis(250));
+        loop {
+            tokio::select! {
+                // 多个事件同时就绪时优先退出，其次处理断线，避免为失效线路发送配置。
+                biased;
+                _ = &mut *stop => return ConnectionEvent::Shutdown,
+                reason = active.conn.closed() => return ConnectionEvent::Disconnected(reason),
+                _ = tick.tick() => {
+                    if active.first_frame_timed_out(&self.session.shared) {
+                        return ConnectionEvent::FirstFrameTimeout;
+                    }
+                }
+                Ok(()) = self.events.hello_caps.changed() => {
+                    // 读取并标记为已观察，一次处理可以合并连续发生的多次能力收紧。
+                    return ConnectionEvent::Capabilities(*self.events.hello_caps.borrow_and_update());
+                }
+                Some(want) = self.events.line_rx.recv() => {
+                    // 线路没有实际变化时继续等待，不为重复点击拆掉可用连接。
+                    if want != self.route.relay_only { return ConnectionEvent::SwitchRoute(want); }
+                }
+            }
+        }
+    }
+
+    // 超时提示由管理器持有，关闭连接时不会被本轮接收任务的清理打断。
+    // 标记后台停止、关闭当前传输并展示错误；窗口若已先退出，stop 会取消剩余提示等待。
+    async fn on_first_frame_timeout(&self, stop: &mut tokio::sync::oneshot::Receiver<()>) {
+        self.session.shared.lifecycle.request_stop();
+        let why = tr("已连接，但等待首个完整视频帧超时", "Connected, but timed out waiting for the first complete video frame");
+        if let ConnectionState::Connected(active) = &self.connection {
+            active.conn.close(0u32.into(), b"no first video frame");
+        }
+        closed_status(why.to_owned());
+        crate::toolbar::closed(why);
+        tokio::select! {
+            _ = stop => (),
+            _ = tokio::time::sleep(CLOSED_NOTICE) => window::close(),
+        }
+    }
+
+    // 将最新能力通过现有控制流发送；写任务不可用时停止会话，避免等待不会到达的编码切换。
+    fn on_capabilities(&mut self, caps: u8) {
+        if let Err(e) = send_codec_change(&self.session.shared.controls.ctrl, caps, &mut self.codec_epoch) {
+            log!("codec fallback: {e}");
+            self.session.shared.lifecycle.request_stop();
+            window::close();
+        }
+    }
+
+    // 先等待旧接收任务退出，再根据 reason 和关闭意图决定是否重拨；停止信号可以打断提示等待。
+    async fn on_disconnected(&mut self, reason: ConnectionError, stop: &mut tokio::sync::oneshot::Receiver<()>) {
+        self.retire_connection(false).await;
+        let decision = tokio::select! {
+            biased;
+            _ = &mut *stop => return,
+            result = self.classify_disconnect(&reason) => result,
+        };
+        let Some((why, message)) = decision else { return };
+        self.begin_reconnect(message);
+        if why == Rejoin::Privacy {
+            // 旧帧生产者已完全退出，撤销授权后不能再呈现旧画面。
+            let _ = self.session.frames.take_wait(Duration::ZERO);
+        }
+        self.restore_connection(Some(why), stop).await;
+    }
+
+    // 用户切线时主动关闭旧传输，尝试新策略或恢复原策略；成功建立端点后仍需重新握手。
+    async fn on_switch_route(&mut self, relay_only: bool, stop: &mut tokio::sync::oneshot::Receiver<()>) {
+        self.session.shared.context.trace.record(|| tracing::info!(target: "reconnect", relay_only, "User requested route change"));
+        self.begin_reconnect(tr("正在切换线路…", "Switching route…"));
+        self.retire_connection(true).await;
+        let switched = tokio::select! {
+            biased;
+            _ = &mut *stop => return,
+            result = self.switch_route_or_restore_previous(relay_only) => result,
+        };
+        if switched {
+            self.restore_connection(None, stop).await;
+        }
+    }
+
+    // why 为空代表手动切线，有值代表自动恢复；停止信号可以打断包括写流绑定在内的整个恢复过程。
+    async fn restore_connection(&mut self, why: Option<Rejoin>, stop: &mut tokio::sync::oneshot::Receiver<()>) {
+        tokio::select! {
+            biased;
+            _ = stop => (),
+            _ = self.reconnect(why) => (),
+        }
+    }
+
+    // 取走活动连接并等待本轮任务退出。switching 表示原连接可能仍然活着，需要主动发送关闭原因。
+    async fn retire_connection(&mut self, switching: bool) {
+        let old = std::mem::replace(&mut self.connection, ConnectionState::Reconnecting);
+        if let ConnectionState::Connected(mut active) = old {
+            active.tasks.shutdown().await;
+            // 等读任务退出后再解绑外部服务，防止旧流在新连接上重新发布状态。
+            if switching {
+                active.conn.close(0u32.into(), b"route");
+            }
+        }
+        self.session.unbind_control_writer();
+        if let Some(clipboard) = &self.window.clipboard {
+            clipboard.disconnect();
+        }
+        window::game_mouse::connected(false);
+        window::set_remote_lock_state(false, false);
+    }
+
     // 主动退出不再重拨。只有受父窗口管理的分离窗口可以进入等待新授权的状态。
     // 根据传输原因、静默标记及窗口角色返回恢复类型和提示；终止、已退出或无需重拨时返回 None。
-    pub(super) async fn classify_disconnect(&self, reason: &ConnectionError) -> Option<(Rejoin, &'static str)> {
+    async fn classify_disconnect(&self, reason: &ConnectionError) -> Option<(Rejoin, &'static str)> {
         let sh = &self.session.shared;
-        let wstate = &self.state;
+        let wstate = &self.window.state;
         let silent = sh.connection.silent.load(Ordering::SeqCst);
         let leaving = sh.lifecycle.is_stopping() || wstate.closed.load(Ordering::Relaxed);
         let why = if leaving {
             None
-        } else if self.paired_child && privacy_rebind(reason) {
+        } else if self.window.paired_child && privacy_rebind(reason) {
             Some(Rejoin::Privacy)
         } else {
             rejoin_for(reason, silent)
@@ -104,7 +326,7 @@ impl ConnectionManager {
 
     // 旧的分离窗口列表和隐私切换状态属于上一条连接，重连时由新控制流重新发布。
     // 将共享状态切换为重连中，发布 text 并清除过时窗口信息，让下一轮重新上报。
-    pub(super) fn begin_reconnect(&self, text: &str) {
+    fn begin_reconnect(&self, text: &str) {
         let sh = &self.session.shared;
         local().popouts.store(false, Ordering::Release);
         local().private_switch.store(false, Ordering::Release);
@@ -117,7 +339,7 @@ impl ConnectionManager {
 
     // 用户请求的线路无法创建端点时，重新打开原线路。两次都失败才关闭窗口。
     // want 指定新线路。返回 true 表示有可用端点，包括回退原线路成功，尚不表示桌面已恢复。
-    pub(super) async fn switch_route_or_restore_previous(&mut self, want: bool) -> bool {
+    async fn switch_route_or_restore_previous(&mut self, want: bool) -> bool {
         let route = &mut self.route;
         let sh = &self.session.shared;
         if let Err(e) = route.switch(want).await {
@@ -142,12 +364,12 @@ impl ConnectionManager {
 
     // 窗口已关闭或后台发出停止请求时均应放弃下一次尝试。
     fn closing(&self) -> bool {
-        self.session.shared.lifecycle.is_stopping() || self.state.closed.load(Ordering::Relaxed)
+        self.session.shared.lifecycle.is_stopping() || self.window.state.closed.load(Ordering::Relaxed)
     }
 
     // 一次重连过程共用截止时间和授权重试计数。切线立即尝试，丢线与服务交接采用各自的退避策略。
     // 根据 rejoin 分配重试预算和退避策略；成功后由管理器替换连接，再恢复心跳和窗口提示。
-    pub(super) async fn reconnect(&mut self, rejoin: Option<Rejoin>) {
+    async fn reconnect(&mut self, rejoin: Option<Rejoin>) {
         let rescope = rejoin == Some(Rejoin::Privacy);
         let started = Instant::now();
         // 截止时间控制是否发起下一轮尝试。已开始的拨号、握手各有自己的等待限制。
@@ -162,7 +384,7 @@ impl ConnectionManager {
         let mut first_attempt = true;
         // 按授权版本累计布局繁忙次数。版本变化后旧次数不应阻碍新的显示布局。
         let mut attempt_number = 0u32;
-        let mut layout_retries = (self.bound_scope, 0);
+        let mut layout_retries = (self.window.bound_scope, 0);
         loop {
             if self.closing() {
                 return;
@@ -173,7 +395,7 @@ impl ConnectionManager {
             }
 
             // 隐私重绑定不使用普通重连时限。父窗口结束时保留暂停窗口，不再向主机拨号。
-            let mut attempt_scope = self.bound_scope;
+            let mut attempt_scope = self.window.bound_scope;
             if rescope {
                 if crate::popout_link::ended() {
                     crate::toolbar::update(
@@ -186,7 +408,7 @@ impl ConnectionManager {
                 }
                 // 只接受针对当前固定屏幕、比已处理版本更新的授权；等待期间不建立候选连接。
                 let pin = window::pinned_display().unwrap_or_default();
-                let Some((revision, grant)) = crate::popout_link::next(self.bound_scope, &pin) else {
+                let Some((revision, grant)) = crate::popout_link::next(self.window.bound_scope, &pin) else {
                     tokio::time::sleep(Duration::from_millis(200)).await;
                     continue;
                 };
@@ -249,7 +471,7 @@ impl ConnectionManager {
                 Err(ReconnectFailure::Exhausted) => break,
                 Err(ReconnectFailure::Refused(reason)) => {
                     // 布局尚未稳定时允许有限次重试；旧授权无效时等待父窗口发布下一版。
-                    if rescope && park_refused_scope(&reason, attempt_scope, &mut self.bound_scope, &mut layout_retries) {
+                    if rescope && park_refused_scope(&reason, attempt_scope, &mut self.window.bound_scope, &mut layout_retries) {
                         continue;
                     }
                     self.session.shared.context.trace.record(|| tracing::error!(target: "reconnect", code = ?terminal_close_code(&reason), "Host rejected reconnection"));
@@ -304,7 +526,7 @@ impl ConnectionManager {
         attempt: u32,
     ) -> Result<EstablishedConnection, ReconnectFailure> {
         let sh = &self.session.shared;
-        let wstate = &self.state;
+        let wstate = &self.window.state;
         if let Err(e) = self.route.refresh_from_node(&sh.context.trace, "reconnect").await {
             sh.context.trace.record(|| tracing::debug!(target: "reconnect", attempt, "Route refresh failed"));
             log!("refresh route: {e:#}");
@@ -351,7 +573,7 @@ impl ConnectionManager {
         let (send, recv) = self.send_reconnect_hello(&new_conn).await?;
         let runtime = tokio::runtime::Handle::current();
         let (mut pending, binding) = self.session.start_connection_readers(
-            &runtime, &self.route, &new_conn, send, recv, self.clipboard.as_ref(),
+            &runtime, &self.route, &new_conn, send, recv, self.window.clipboard.as_ref(),
         );
         if scope.is_none() {
             self.session.start_video_receiver(&runtime, &mut pending);
@@ -364,7 +586,7 @@ impl ConnectionManager {
                 Ok(_) => (),
                 Err(error) => {
                     sh.context.trace.record(|| tracing::warn!(target: "reconnect", ?error, "Control writer binding failed"));
-                    if error == writer::BindError::WriterStopped {
+                    if error == BindError::WriterStopped {
                         new_conn.close(0u32.into(), b"writer stopped");
                         pending.tasks.shutdown().await;
                         return Err(ReconnectFailure::WriterStopped);
@@ -410,7 +632,7 @@ impl ConnectionManager {
     // 查询固定显示器的最新许可，只有仍指向 revision 时才能提交本次握手。
     fn scope_current(&self, revision: u64) -> bool {
         let display = window::pinned_display().unwrap_or_default();
-        crate::popout_link::next(self.bound_scope, &display).is_some_and(|(current, _)| current == revision)
+        crate::popout_link::next(self.window.bound_scope, &display).is_some_and(|(current, _)| current == revision)
     }
 
     // 等待画面参数时每隔至多 100 毫秒检查一次窗口状态。用户退出时直接撤销候选任务。
@@ -427,11 +649,11 @@ impl ConnectionManager {
         let waiting_deadline = info_started + Duration::from_secs(55);
         loop {
             if self.closing() {
-                if let Some(clipboard) = &self.clipboard {
+                if let Some(clipboard) = &self.window.clipboard {
                     clipboard.disconnect();
                 }
                 pending.tasks.shutdown().await;
-                let (code, reason) = viewer_close(sh.lifecycle.leaving_voluntarily(&self.state.closed));
+                let (code, reason) = viewer_close(sh.lifecycle.leaving_voluntarily(&self.window.state.closed));
                 new_conn.close(code.into(), reason);
                 return Err(ReconnectFailure::Stop);
             }
@@ -468,16 +690,14 @@ impl ConnectionManager {
             pending.conn.close(0u32.into(), b"writer stopped");
             return Err(ReconnectFailure::WriterStopped);
         }
-        if let (Some(clipboard), Some(clip)) = (&self.clipboard, pending.clip.take()) {
-            clipboard.bind(&pending.conn, self.session.plain_tx.clone(), clip);
-        }
+        self.session.bind_clipboard(self.window.clipboard.as_ref(), &mut pending);
         if let Some(revision) = scope {
-            self.bound_scope = revision;
+            self.window.bound_scope = revision;
             popout_picture_wait(false);
             self.session.frames.wake();
             self.session.start_video_receiver(&tokio::runtime::Handle::current(), &mut pending);
         }
-        if let Some(signal) = &self.audio_reset {
+        if let Some(signal) = &self.window.audio_reset {
             signal.request_reset();
         }
         let active = self.session.publish_connection(pending);
@@ -525,6 +745,16 @@ impl ConnectionManager {
             }
         }
     }
+
+    // 保留最后的写流供会话释放按键，回收接收任务后移交实际端点，不在此销毁整个会话。
+    async fn after_connection(mut self) -> Endpoint {
+        // 正常关窗保留写流，主线程发送 ReleaseAll 后再关闭最后一条线路。
+        if let ConnectionState::Connected(active) = &mut self.connection {
+            active.tasks.shutdown().await;
+        }
+        self.connection = ConnectionState::Closing;
+        self.route.ep
+    }
 }
 
 // 主机给出终止原因时保留原始错误，交给授权判断和界面提示。否则关闭本轮连接，允许继续尝试。
@@ -535,4 +765,12 @@ async fn reconnect_failure_or_retry(conn: &Connection) -> ReconnectFailure {
     }
     conn.close(0u32.into(), b"retry");
     ReconnectFailure::Retry
+}
+
+// 递增编码代次并按 caps 投递编码请求；控制写任务已退出时返回错误。
+fn send_codec_change(ctrl: &CtrlTx, caps: u8, epoch: &mut u32) -> Result<()> {
+    // 能力只会收紧，最多从 HEVC 4:4:4 降至 HEVC 4:2:0，再降至 H.264。
+    *epoch += 1;
+    let hevc = caps & CAN_HEVC != 0;
+    ctrl.send(Msg::SetCodec { hevc, yuv444: hevc && caps & CAN_HEVC444 != 0, epoch: *epoch }).map_err(|_| anyhow!("control writer stopped"))
 }

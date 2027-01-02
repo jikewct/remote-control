@@ -1,35 +1,51 @@
-use super::*;
+use crate::viewer_node::{
+    CtrlTx, Duration, Instant, Msg, Ordering, Result, SendStream, StampedMsg, ViewerTrace, local, mpsc, watch, window,
+};
+
+use crate::viewer_node::startup::ViewerInput;
+#[cfg(target_os = "macos")]
+use crate::viewer_node::{Arc, session::PlaybackSignal};
+use rc_viewer::control::{MousePacer, encode_stamped_batch};
 use tokio::sync::oneshot;
+
+// 每次绑定同时移交控制写流、锁定键能力和本轮专用消息，防止不同连接的资源交叉使用。
+pub(in crate::viewer_node) type WriterBinding = (SendStream, watch::Receiver<u8>, mpsc::UnboundedReceiver<Msg>);
+
+// 输入队列初始化的结果。任务所有权交给服务，消息入口交给会话和窗口。
+pub(in crate::viewer_node) struct SessionControls {
+    // 控制转发及写任务，跨重连复用。
+    pub(in crate::viewer_node) tasks: tokio::task::JoinSet<()>,
+    // 键鼠等带时间戳消息的入口。
+    pub(in crate::viewer_node) control: CtrlTx,
+    // 工具栏、音频等普通配置的入口。
+    pub(in crate::viewer_node) plain_tx: mpsc::UnboundedSender<Msg>,
+    // 用来切换写流的独立通道。
+    pub(in crate::viewer_node) writer_tx: WriterTx,
+    #[cfg(target_os = "macos")]
+    // macOS 播放器的配置变更唤醒信号。
+    pub(in crate::viewer_node) playback: Arc<PlaybackSignal>,
+}
 
 // 写任务先确认补发成功，再等待管理器复核授权。任一方退出都会关闭对应通道。
 // 调用方只持有一次性放行凭据。丢弃凭据表示候选已失效。
-pub(super) type BindingCommit = oneshot::Sender<()>;
-type BindingResult = Result<BindingCommit, BindError>;
+pub(in crate::viewer_node) type BindingCommit = oneshot::Sender<()>;
+pub(in crate::viewer_node) type BindingResult = Result<BindingCommit, BindError>;
 type BindingReply = oneshot::Sender<BindingResult>;
-pub(super) type WriterTx = mpsc::UnboundedSender<WriterCommand>;
+pub(in crate::viewer_node) type WriterTx = mpsc::UnboundedSender<WriterCommand>;
 
-pub(super) enum WriterCommand {
+pub(in crate::viewer_node) enum WriterCommand {
     Bind { binding: WriterBinding, reply: BindingReply },
     Unbind,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum BindError {
+pub(in crate::viewer_node) enum BindError {
     WriterStopped,
     WriteFailed,
     Timeout,
 }
 
-impl SessionHandle {
-    // 只等待本轮写流的确认。超时或关窗丢弃接收端，写任务随即撤销未提交的绑定。
-    pub(super) async fn bind_control_writer(&self, binding: WriterBinding) -> BindingResult {
-        let (reply, ready) = oneshot::channel();
-        self.writer_tx.send(WriterCommand::Bind { binding, reply }).map_err(|_| BindError::WriterStopped)?;
-        wait_for_binding(ready, Duration::from_secs(5)).await
-    }
-}
-
-async fn wait_for_binding(ready: oneshot::Receiver<BindingResult>, limit: Duration) -> BindingResult {
+pub(in crate::viewer_node) async fn wait_for_binding(ready: oneshot::Receiver<BindingResult>, limit: Duration) -> BindingResult {
     match tokio::time::timeout(limit, ready).await {
         Ok(Ok(result)) => result,
         Ok(Err(_)) => Err(BindError::WriterStopped),
@@ -59,7 +75,7 @@ async fn confirm_binding(reply: BindingReply) -> bool {
 
 // 转发任务和写任务只启动一次。窗口输入自带时间戳，配置消息由转发任务包装后进入同一队列。
 // 消费 input 的唯一接收端，在 rt 上启动配置转发和控制写入；返回发送端及任务组供会话接管。
-pub(super) fn start_session_controls(rt: &tokio::runtime::Runtime, input: ViewerInput, trace: ViewerTrace) -> Result<SessionControls> {
+pub(in crate::viewer_node) fn start_session_controls(rt: &tokio::runtime::Runtime, input: ViewerInput, trace: ViewerTrace) -> Result<SessionControls> {
     // 同一个发送端也保存在窗口状态中，不能在这里重建队列或重置输入时钟。
     let ViewerInput { control: ctrl_tx, receiver: ctrl_rx, epoch: input_epoch } = input;
     let plain_ctrl = ctrl_tx.clone();
@@ -319,6 +335,36 @@ fn prepare_window_input_batch(
     // 先合并连续移动，再按发送间隔节流。按键和点击仍保持原顺序。
     coalesce_ctrl(batch);
     pacer.pace(batch, Instant::now());
+}
+
+/// 发布当前写流对应的锁定键掩码，并同步平台窗口是否启用该功能。
+fn set_lock_keys_supported(supported: u8) {
+    local().lock_keys_supported.store(supported, Ordering::Release);
+    window::enable_lock_keys(supported != 0);
+}
+
+// 原地压缩可合并的输入。滚轮仅合并同向且数值可安全相加的事件。
+fn coalesce_ctrl(batch: &mut Vec<StampedMsg>) {
+    use rc_viewer::control::{InputCoalescer, WheelPolicy};
+    InputCoalescer(WheelPolicy::SameDirectionChecked).compact(batch);
+}
+
+// 换流时只延续可重复应用的配置。旧输入、解锁、剪贴板通知、屏幕操作等不得跨连接重放。
+// 本轮绑定前生成的分辨率和 DPI 设置也会经过这里，关键帧请求走连接专属队列。
+// 排空 ctrl_rx 并重建 kept，只保留白名单内可在新连接重复应用的设置。
+fn drain_stale_inputs_for_reconnect(
+    ctrl_rx: &mut mpsc::UnboundedReceiver<StampedMsg>,
+    kept: &mut Vec<StampedMsg>,
+) {
+    kept.clear();
+    while let Ok(item) = ctrl_rx.try_recv() {
+        if matches!(item.msg,
+            Msg::Quality(_) | Msg::Audio(_) | Msg::Throttle { .. } | Msg::SetCodec { .. }
+            | Msg::SetDesktopResolution { .. } | Msg::SetMonitorDpi { .. } | Msg::SetLockOnDisconnect { .. }
+        ) {
+            kept.push(item);
+        }
+    }
 }
 
 #[cfg(test)]

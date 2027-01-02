@@ -1,4 +1,9 @@
-use super::*;
+use super::{maybe_request_key, normalize_hevc_caps, note_first_present, require_h264, send_rx_event, with_current_picture};
+use crate::viewer_node::{
+    Arc, CAN_HEVC, CAN_HEVC444, CLOSED_NOTICE, Codec, Decoder, Delivered, Duration, FrameQueue, Gpu, HWND, Instant, Msg,
+    Mutex, Ordering, Picture, Presenter, Result, Shared, anyhow, closed_status, is_minimized, local, log, mf, session,
+    tr, watch, window,
+};
 use windows::Win32::{Foundation::LUID, Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1}};
 
 const ALL_HEVC: u8 = CAN_HEVC | CAN_HEVC444;
@@ -392,7 +397,7 @@ fn build_renderer(hwnd: HWND, warp_only: bool, mut initial: Option<SelectedGpu>,
 /// 拨号期间就启动渲染线程。GPU、D3D 上下文和交换链始终留在同一线程，
 /// 握手只取能力位，收到主机的画面信息后再通过 attach 交付帧队列。
 // 跨越首拨和握手的渲染准备对象。同步方接收能力，随后一次性交付会话与帧队列。
-pub(super) struct PreparedRenderer {
+pub(in crate::viewer_node) struct PreparedRenderer {
     // 明确只用 H.264 时握手不必等待 HEVC 探测。
     h264_only: bool,
     // 工作线程向调用方发送能力探测结果，区别于最终渲染是否成功。
@@ -420,7 +425,7 @@ impl PreparedRenderer {
             // 若拨号或握手失败，发送端会随准备资源一起释放，此线程直接结束。
             let Ok((sh, frames)) = wait.recv() else { return };
             let result = renderer.and_then(|(selected, presenter)| render_ready(&sh, frames, window.picture(), selected, presenter, excluded));
-            if let Err(e) = result { super::session::render_error(&sh, e); }
+            if let Err(e) = result { session::render_error(&sh, e); }
         }))?;
         Ok(Self { h264_only: hint.is_some_and(|c| normalize_hevc_caps(c) == 0), probed, start, worker })
     }
