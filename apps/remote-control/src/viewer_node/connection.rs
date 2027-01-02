@@ -183,14 +183,12 @@ impl ConnectionManager {
         }
     }
 
-    // why 为空代表手动切线，有值代表自动恢复；只有返回完整活动连接才重新进入 Connected。
+    // why 为空代表手动切线，有值代表自动恢复；停止信号可以打断包括写流绑定在内的整个恢复过程。
     async fn restore_connection(&mut self, why: Option<Rejoin>, stop: &mut tokio::sync::oneshot::Receiver<()>) {
         tokio::select! {
             biased;
             _ = stop => (),
-            next = self.reconnect(why) => {
-                if let Some(active) = next { self.connection = ConnectionState::Connected(active); }
-            }
+            _ = self.reconnect(why) => (),
         }
     }
 
@@ -204,7 +202,7 @@ impl ConnectionManager {
                 active.conn.close(0u32.into(), b"route");
             }
         }
-        let _ = self.session.writer_tx.send(None);
+        let _ = self.session.writer_tx.send(WriterCommand::Unbind);
         if let Some(clipboard) = &self.clipboard {
             clipboard.disconnect();
         }

@@ -80,7 +80,7 @@ impl<'a> HandshakingSession<'a> {
                         self.services.start_primary_services(rt, sh.context.view_only)?;
                     }
                     // 先启动控制和媒体接收，再等待画面参数，避免阻塞负责产生这些参数的任务。
-                    let mut pending = self.handle.start_connection_readers(
+                    let (mut pending, binding) = self.handle.start_connection_readers(
                         rt.handle(), &self.route, conn, send, recv, self.services.clipboard.as_ref(),
                     );
                     sh.context.trace.record(|| tracing::debug!(target: "stream", "Control stream opened and readers started"));
@@ -88,7 +88,9 @@ impl<'a> HandshakingSession<'a> {
                     sh.context.trace.record(
                         || tracing::debug!(target: "handshake", timeout_ms = 18000, approval_timeout_ms = 55000, "Waiting for host response"),
                     );
-                    let picture = rt.block_on(while_open(&self.stop, Some(conn), wait_for_initial_picture(&sh.presentation, conn, &mut pending.info_rx)))?;
+                    let picture = rt.block_on(while_open(
+                        &self.stop, Some(conn), self.handle.prepare_initial_connection(&mut pending, binding),
+                    ))?;
                     match picture {
                         Ok((width, height, encoder)) => {
                             // 收到参数或允许占位显示后，才向主机转发本地输入和剪贴板。
@@ -96,7 +98,7 @@ impl<'a> HandshakingSession<'a> {
                                 clipboard.bind(conn, self.handle.plain_tx.clone(), clip);
                             }
                             sh.connection.note_activity();
-                            let active = self.handle.activate_connection(pending);
+                            let active = self.handle.publish_connection(pending);
                             return Ok((active, PictureInfo { width, height, encoder }));
                         }
                         Err(message) => {
@@ -143,6 +145,26 @@ impl<'a> HandshakingSession<'a> {
             }
             bail!("{}", closed.and_then(|r| refusal(r, privacy_error.as_deref())).unwrap_or(open_error));
         }
+    }
+}
+
+impl SessionHandle {
+    // 首拨和握手期间的服务交接共用此流程。写流失败仍交给外层判定交接或主机拒绝。
+    async fn prepare_initial_connection(
+        &self,
+        pending: &mut PendingConnection,
+        binding: WriterBinding,
+    ) -> Result<(u32, u32, String), String> {
+        let picture = wait_for_initial_picture(&self.shared.presentation, &pending.conn, &mut pending.info_rx).await?;
+        let commit = self.bind_control_writer(binding).await.map_err(|error| {
+            self.shared.context.trace.record(|| tracing::warn!(target: "handshake", ?error, "Control writer binding failed"));
+            tr("绑定控制通道失败", "Failed to bind control stream").to_string()
+        })?;
+        if pending.conn.close_reason().is_some() {
+            return Err(tr("连接已关闭", "Connection closed").to_string());
+        }
+        commit.send(()).map_err(|_| tr("控制写任务已退出", "Control writer stopped").to_string())?;
+        Ok(picture)
     }
 }
 

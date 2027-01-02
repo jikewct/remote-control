@@ -9,8 +9,17 @@ enum ReconnectFailure {
     Refused(ConnectionError),
     // 窗口或会话已停止，不再显示重连失败。
     Stop,
+    // 跨连接复用的写任务已退出，继续拨号无法恢复。
+    WriterStopped,
     // 当前恢复路径无法继续，交给外层统一结束。
     Exhausted,
+}
+
+// 读写资源和授权版本属于同一次握手，只能一起提交或一起放弃。
+struct EstablishedConnection {
+    pending: PendingConnection,
+    commit: writer::BindingCommit,
+    scope: Option<u64>,
 }
 
 // 重连握手期间还没有交给 ActiveConnection。监督任务被关窗取消时，由此处关闭候选连接。
@@ -137,8 +146,8 @@ impl ConnectionManager {
     }
 
     // 一次重连过程共用截止时间和授权重试计数。切线立即尝试，丢线与服务交接采用各自的退避策略。
-    // 根据 rejoin 分配重试预算和退避策略；成功返回已激活的连接，取消、拒绝或耗尽预算返回 None。
-    pub(super) async fn reconnect(&mut self, rejoin: Option<Rejoin>) -> Option<ActiveConnection> {
+    // 根据 rejoin 分配重试预算和退避策略；成功后由管理器替换连接，再恢复心跳和窗口提示。
+    pub(super) async fn reconnect(&mut self, rejoin: Option<Rejoin>) {
         let rescope = rejoin == Some(Rejoin::Privacy);
         let started = Instant::now();
         // 截止时间控制是否发起下一轮尝试。已开始的拨号、握手各有自己的等待限制。
@@ -156,7 +165,7 @@ impl ConnectionManager {
         let mut layout_retries = (self.bound_scope, 0);
         loop {
             if self.closing() {
-                return None;
+                return;
             }
             let now = Instant::now();
             if !rescope && now >= deadline {
@@ -173,7 +182,7 @@ impl ConnectionManager {
                         vec![],
                         true,
                     );
-                    return None;
+                    return;
                 }
                 // 只接受针对当前固定屏幕、比已处理版本更新的授权；等待期间不建立候选连接。
                 let pin = window::pinned_display().unwrap_or_default();
@@ -204,7 +213,7 @@ impl ConnectionManager {
             }
             first_attempt = false;
             if self.closing() {
-                return None;
+                return;
             }
             if !rescope && Instant::now() >= deadline {
                 break;
@@ -217,18 +226,26 @@ impl ConnectionManager {
             // 一轮尝试包括刷新线路、拨号、重发 Hello 和确认画面。只有明确拒绝才进入拒绝处理。
             attempt_number += 1;
             self.session.shared.context.trace.record(|| tracing::debug!(target: "reconnect", attempt_number, delay_ms = wait.as_millis(), "Starting reconnect attempt"));
-            match self.try_reconnect(rescope, attempt_scope, rejoin.is_some(), attempt_number).await {
-                Ok(active) => {
-                    let (path, _, rtt) = net::selected_path(&active.conn);
-                    self.session.shared.context.trace.record(|| tracing::debug!(target: "reconnect", attempt_number, rtt_ms = %format_rtt_wire(path, rtt), "Connection restored"));
-                    self.session.shared.context.trace.reconnected(started.elapsed(), path_kind_code(path));
-                    return Some(active);
+            let scope = rescope.then_some(attempt_scope);
+            match self.reconnect_once(scope, attempt_number).await {
+                Ok(()) => {
+                    self.after_reconnect(rejoin.is_some(), attempt_number, started);
+                    return;
+                }
+                Err(ReconnectFailure::WriterStopped) => {
+                    let reason = tr("控制写任务已退出", "Control writer stopped");
+                    self.session.shared.lifecycle.request_stop();
+                    closed_status(reason.to_string());
+                    crate::toolbar::closed(reason);
+                    tokio::time::sleep(CLOSED_NOTICE).await;
+                    window::close();
+                    return;
                 }
                 Err(ReconnectFailure::Retry) => {
                     self.session.shared.context.trace.record(|| tracing::debug!(target: "reconnect", attempt_number, "Reconnect attempt incomplete, scheduling retry"));
                     continue;
                 }
-                Err(ReconnectFailure::Stop) => return None,
+                Err(ReconnectFailure::Stop) => return,
                 Err(ReconnectFailure::Exhausted) => break,
                 Err(ReconnectFailure::Refused(reason)) => {
                     // 布局尚未稳定时允许有限次重试；旧授权无效时等待父窗口发布下一版。
@@ -237,7 +254,7 @@ impl ConnectionManager {
                     }
                     self.session.shared.context.trace.record(|| tracing::error!(target: "reconnect", code = ?terminal_close_code(&reason), "Host rejected reconnection"));
                     self.close_after_refusal(reason).await;
-                    return None;
+                    return;
                 }
             }
         }
@@ -251,7 +268,6 @@ impl ConnectionManager {
             tokio::time::sleep(CLOSED_NOTICE).await;
             window::close();
         }
-        None
     }
 
     // 成功切线后同时更新退出清理所用的端点和工具栏记录的线路。
@@ -274,10 +290,19 @@ impl ConnectionManager {
         true
     }
 
+    // 单次尝试只负责建立并替换连接。外层统一决定成功提示、退避重试或关闭。
+    async fn reconnect_once(&mut self, scope: Option<u64>, attempt: u32) -> Result<(), ReconnectFailure> {
+        let established = self.establish_connection(scope, attempt).await?;
+        self.replace_connection(established)
+    }
+
     // 刷新可能更换端点。在耗时操作后重复检查窗口是否关闭，避免退出后仍发布新连接。
-    // rescope 指定是否重验授权，attempt_scope 对应本轮版本，automatic 区分自动恢复与切线，attempt 用于日志。
-    // 返回已完成读写绑定的连接，或让外层决定是否重试的分类错误。
-    async fn try_reconnect(&mut self, rescope: bool, attempt_scope: u64, automatic: bool, attempt: u32) -> Result<ActiveConnection, ReconnectFailure> {
+    // scope 为本轮隐私授权版本。只返回读端就绪、写端已装入且尚未放行窗口输入的候选。
+    async fn establish_connection(
+        &mut self,
+        scope: Option<u64>,
+        attempt: u32,
+    ) -> Result<EstablishedConnection, ReconnectFailure> {
         let sh = &self.session.shared;
         let wstate = &self.state;
         if let Err(e) = self.route.refresh_from_node(&sh.context.trace, "reconnect").await {
@@ -285,7 +310,6 @@ impl ConnectionManager {
             log!("refresh route: {e:#}");
             return Err(ReconnectFailure::Retry);
         }
-        // 刷新可能替换端点，拨号之前就同步给退出路径，即使本轮没有连通也能释放正确资源。
 
         if sh.lifecycle.is_stopping() || wstate.closed.load(Ordering::Relaxed) {
             return Err(ReconnectFailure::Stop);
@@ -318,43 +342,42 @@ impl ConnectionManager {
                 return Err(ReconnectFailure::Exhausted);
             }
         }
-        if rescope && !self.scope_current(attempt_scope) {
+        if scope.is_some_and(|revision| !self.scope_current(revision)) {
             new_conn.close(0u32.into(), b"scope changed");
             return Err(ReconnectFailure::Retry);
         }
-        // 候选从此可能在异步等待中被取消，守卫覆盖 Hello 发送和等待画面两个阶段。
+        // 关窗可能打断 Hello、画面等待或写流确认。候选尚未发布，由守卫补发关闭通知。
         let _candidate = ReconnectCandidate { conn: &new_conn, shared: sh, window: wstate };
         let (send, recv) = self.send_reconnect_hello(&new_conn).await?;
         let runtime = tokio::runtime::Handle::current();
-        let mut pending = self.session.start_connection_readers(&runtime, &self.route, &new_conn, send, recv, self.clipboard.as_ref());
-        // 普通重连并行接收视频；隐私重绑定必须先确认指定屏幕和授权版本。
-        if !rescope {
+        let (mut pending, binding) = self.session.start_connection_readers(
+            &runtime, &self.route, &new_conn, send, recv, self.clipboard.as_ref(),
+        );
+        if scope.is_none() {
             self.session.start_video_receiver(&runtime, &mut pending);
         }
-        let ready = self.wait_for_reconnect_picture(&mut pending, rescope.then_some(attempt_scope)).await?;
-        // 等待画面参数期间主窗口可能再次更改授权。提交新连接前重新核对版本，
-        // 若已过期就撤销本轮任务，不能把旧授权对应的画面交给渲染线程。
-        let scope_current = !rescope || self.scope_current(attempt_scope);
-        if ready && scope_current && !self.closing() && new_conn.close_reason().is_none() {
-            if let (Some(clipboard), Some(clip)) = (&self.clipboard, pending.clip.take()) {
-                clipboard.bind(&new_conn, self.session.plain_tx.clone(), clip);
+        let ready = self.wait_for_reconnect_picture(&mut pending, scope).await?;
+        if ready && self.can_replace_connection(&new_conn, scope) {
+            match self.session.bind_control_writer(binding).await {
+                // 写入等待期间授权可能再次变化。放弃 commit 会让写任务撤销候选，不会转发窗口输入。
+                Ok(commit) if self.can_replace_connection(&new_conn, scope) => return Ok(EstablishedConnection { pending, commit, scope }),
+                Ok(_) => (),
+                Err(error) => {
+                    sh.context.trace.record(|| tracing::warn!(target: "reconnect", ?error, "Control writer binding failed"));
+                    if error == writer::BindError::WriterStopped {
+                        new_conn.close(0u32.into(), b"writer stopped");
+                        pending.tasks.shutdown().await;
+                        return Err(ReconnectFailure::WriterStopped);
+                    }
+                }
             }
-            if rescope {
-                self.bound_scope = attempt_scope;
-                popout_picture_wait(false);
-                self.session.frames.wake();
-                self.session.start_video_receiver(&runtime, &mut pending);
-            }
-            return Ok(self.resume_session(pending, automatic));
-        }
-
-        // 候选连接未通过检查，等待视频任务退出后才能尝试下一条连接。
-        if let Some(clipboard) = &self.clipboard {
-            clipboard.disconnect();
         }
         pending.tasks.shutdown().await;
-        let _ = self.session.writer_tx.send(None);
         Err(reconnect_failure_or_retry(&new_conn).await)
+    }
+
+    fn can_replace_connection(&self, conn: &Connection, scope: Option<u64>) -> bool {
+        !self.closing() && conn.close_reason().is_none() && scope.is_none_or(|revision| self.scope_current(revision))
     }
 
     // 写入失败时先查询主机拒绝原因，避免把拒绝误判为临时断网。
@@ -438,17 +461,35 @@ impl ConnectionManager {
         }
     }
 
-    // 先清空旧音频，再绑定新控制流。更新时间和静默标记后才通知窗口恢复正常。
-    // 消费已经复核的 pending，重置媒体和心跳状态，返回长期监听的连接；automatic 只影响恢复提示。
-    fn resume_session(&self, pending: PendingConnection, automatic: bool) -> ActiveConnection {
-        let sh = &self.session.shared;
-        let (k, addr, rtt) = net::selected_path(&pending.conn);
-        log!("reconnected via {} {addr} (rtt {rtt:.0} ms)", net::path_label(k));
+    // 写流确认之后同步接管候选。中途没有 await，停止事件不会把连接替换打断在两个状态之间。
+    fn replace_connection(&mut self, established: EstablishedConnection) -> Result<(), ReconnectFailure> {
+        let EstablishedConnection { mut pending, commit, scope } = established;
+        if commit.send(()).is_err() {
+            pending.conn.close(0u32.into(), b"writer stopped");
+            return Err(ReconnectFailure::WriterStopped);
+        }
+        if let (Some(clipboard), Some(clip)) = (&self.clipboard, pending.clip.take()) {
+            clipboard.bind(&pending.conn, self.session.plain_tx.clone(), clip);
+        }
+        if let Some(revision) = scope {
+            self.bound_scope = revision;
+            popout_picture_wait(false);
+            self.session.frames.wake();
+            self.session.start_video_receiver(&tokio::runtime::Handle::current(), &mut pending);
+        }
         if let Some(signal) = &self.audio_reset {
             signal.request_reset();
         }
-        // 复用激活流程重新绑定写流。随后才清除断线标记，让心跳和界面恢复正常。
-        let active = self.session.activate_connection(pending);
+        let active = self.session.publish_connection(pending);
+        self.connection = ConnectionState::Connected(active);
+        Ok(())
+    }
+
+    // 只有活动连接已经替换，才恢复心跳、窗口状态和重连统计。
+    fn after_reconnect(&self, automatic: bool, attempt_number: u32, started: Instant) {
+        let sh = &self.session.shared;
+        let (path, addr, rtt) = net::selected_path(&sh.connection.current());
+        log!("reconnected via {} {addr} (rtt {rtt:.0} ms)", net::path_label(path));
         sh.connection.resume();
         sh.presentation.paused.report_connected(|line| {
             status(line);
@@ -459,7 +500,8 @@ impl ConnectionManager {
             };
             crate::toolbar::update(crate::toolbar::Tone::Good, done.into(), vec![], false);
         });
-        active
+        sh.context.trace.record(|| tracing::debug!(target: "reconnect", attempt_number, rtt_ms = %format_rtt_wire(path, rtt), "Connection restored"));
+        sh.context.trace.reconnected(started.elapsed(), path_kind_code(path));
     }
 
     // 分离屏幕失效时立即关闭；其他明确拒绝先展示主机给出的原因。

@@ -19,7 +19,7 @@ mod writer;
 use handshake::send_hello;
 use connection::{ConnectionManager, ConnectionState};
 use tasks::{SessionStart, SessionTasks};
-use writer::start_session_controls;
+use writer::{WriterCommand, WriterTx, start_session_controls};
 
 // 只交接一次首次连接和待发送的桌面握手消息。
 // QUIC 已经连通，但主机尚未接受桌面请求。只有 before_handshake 能把这组资源移交给握手阶段。
@@ -243,9 +243,6 @@ fn keep_wlan_low_latency_until_exit() -> Result<std::sync::mpsc::Sender<()>> {
 // 写任务绑定到一条连接时，同时切换写流、锁定键能力和该连接独有的消息队列。
 // 每次绑定同时移交控制写流、锁定键能力和本轮专用消息，防止不同连接的资源交叉使用。
 type WriterBinding = (SendStream, watch::Receiver<u8>, mpsc::UnboundedReceiver<Msg>);
-// 发送 Some 替换写入目标，发送 None 暂时解绑；所有发送端释放才结束写任务。
-type WriterTx = mpsc::UnboundedSender<Option<WriterBinding>>;
-
 // 输入队列初始化的结果。任务所有权交给服务，消息入口交给会话和窗口。
 struct SessionControls {
     // 控制转发及写任务，跨重连复用。
@@ -393,8 +390,6 @@ struct PendingConnection {
     info_rx: PictureReceiver,
     // 剪贴板绑定前暂存本轮通知和数据。
     clip: Option<Arc<crate::clipsync::PendingClip>>,
-    // 激活时一次性转交给控制写任务。
-    binding: WriterBinding,
     // 暂存先于激活到达的显示信息，激活后应用设置。
     dpi: Arc<Mutex<super::control::DpiRestore>>,
     // 视频接收端与首帧超时检查共享的标志。
@@ -408,7 +403,7 @@ struct PendingConnection {
 impl SessionHandle {
     // 每轮都创建独立的读流、剪贴板暂存区和视频事件队列，防止旧连接的数据进入新连接。
     // 使用 rt 和 route 启动 conn 的接收任务；recv 立即交给读任务，send 暂存到待绑定对象。
-    // clipboard 决定是否建立暂存区。返回 PendingConnection，此时仍可因授权变化放弃候选。
+    // clipboard 决定是否建立暂存区。分别返回候选读端和一次性移交给写任务的资源。
     fn start_connection_readers(
         &self,
         rt: &tokio::runtime::Handle,
@@ -417,7 +412,7 @@ impl SessionHandle {
         send: SendStream,
         recv: RecvStream,
         clipboard: Option<&crate::clipsync::ViewerClipboard>,
-    ) -> PendingConnection {
+    ) -> (PendingConnection, WriterBinding) {
         let sh = &self.shared;
         // 清除上一轮的阻塞提示。只有本轮控制流报告的状态能决定本轮是否已就绪。
         sh.presentation.hint.store(crate::proto::HINT_NONE, Ordering::SeqCst);
@@ -447,17 +442,17 @@ impl SessionHandle {
         // 关键帧请求只属于当前连接。写任务解绑时会一起丢弃这个接收端。
         let (video_ctrl_tx, video_ctrl_rx) = mpsc::unbounded_channel();
         // 暂存写流和接收任务，等主机允许显示后再把写流装入长期运行的控制写任务。
-        PendingConnection {
+        let pending = PendingConnection {
             conn: conn.clone(),
             tasks,
             info_rx,
             clip,
-            binding: (send, lock_keys, video_ctrl_rx),
             dpi,
             first_video: Default::default(),
             video_ctrl_tx,
             video_events: Some(video_events),
-        }
+        };
+        (pending, (send, lock_keys, video_ctrl_rx))
     }
 
     // video_rx::run 会重置帧队列代次，因此必须在允许接收新画面时才调用。
@@ -477,12 +472,10 @@ impl SessionHandle {
     }
 
     // 绑定新写流后再同步 DPI 和断开锁屏策略，避免把设置写到上一条连接。
-    // 消费候选并发布快照、写流和显示偏好，返回只保留连接级生命周期资源的 ActiveConnection。
-    fn activate_connection(&self, pending: PendingConnection) -> ActiveConnection {
+    // 消费已确认写流的候选并发布快照和显示偏好，返回只保留连接级生命周期资源的 ActiveConnection。
+    fn publish_connection(&self, pending: PendingConnection) -> ActiveConnection {
         let sh = &self.shared;
-        // 先公布活动连接，再发送绑定通知，让退出路径和首帧统计读到当前连接。
         self.publish.send_replace(pending.conn.clone());
-        let _ = self.writer_tx.send(Some(pending.binding));
         pending.dpi.lock().unwrap().connected(&sh.controls.ctrl, sh.presentation.hint.load(Ordering::Acquire));
         if window::privacy_allowed() && !window::detached() {
             let _ = sh.controls.ctrl.send(Msg::SetLockOnDisconnect { on: crate::quality::lock_on_disconnect() });

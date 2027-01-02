@@ -1,4 +1,61 @@
 use super::*;
+use tokio::sync::oneshot;
+
+// 写任务先确认补发成功，再等待管理器复核授权。任一方退出都会关闭对应通道。
+// 调用方只持有一次性放行凭据。丢弃凭据表示候选已失效。
+pub(super) type BindingCommit = oneshot::Sender<()>;
+type BindingResult = Result<BindingCommit, BindError>;
+type BindingReply = oneshot::Sender<BindingResult>;
+pub(super) type WriterTx = mpsc::UnboundedSender<WriterCommand>;
+
+pub(super) enum WriterCommand {
+    Bind { binding: WriterBinding, reply: BindingReply },
+    Unbind,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum BindError {
+    WriterStopped,
+    WriteFailed,
+    Timeout,
+}
+
+impl SessionHandle {
+    // 只等待本轮写流的确认。超时或关窗丢弃接收端，写任务随即撤销未提交的绑定。
+    pub(super) async fn bind_control_writer(&self, binding: WriterBinding) -> BindingResult {
+        let (reply, ready) = oneshot::channel();
+        self.writer_tx.send(WriterCommand::Bind { binding, reply }).map_err(|_| BindError::WriterStopped)?;
+        wait_for_binding(ready, Duration::from_secs(5)).await
+    }
+}
+
+async fn wait_for_binding(ready: oneshot::Receiver<BindingResult>, limit: Duration) -> BindingResult {
+    match tokio::time::timeout(limit, ready).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(_)) => Err(BindError::WriterStopped),
+        Err(_) => Err(BindError::Timeout),
+    }
+}
+
+// 写任务在补发设置期间也监听取消。超时后即使网络恢复，也不能继续装入已撤销的流。
+async fn prepare_binding(mut reply: BindingReply, write: impl std::future::Future<Output = bool>) -> Option<BindingReply> {
+    let sent = tokio::select! {
+        biased;
+        _ = reply.closed() => return None,
+        sent = write => sent,
+    };
+    if !sent {
+        let _ = reply.send(Err(BindError::WriteFailed));
+        return None;
+    }
+    Some(reply)
+}
+
+// 写端已就绪，等待发起方确认授权仍有效。关闭窗口或丢弃候选都会解除等待。
+async fn confirm_binding(reply: BindingReply) -> bool {
+    let (commit, committed) = oneshot::channel();
+    reply.send(Ok(commit)).is_ok() && committed.await.is_ok()
+}
 
 // 转发任务和写任务只启动一次。窗口输入自带时间戳，配置消息由转发任务包装后进入同一队列。
 // 消费 input 的唯一接收端，在 rt 上启动配置转发和控制写入；返回发送端及任务组供会话接管。
@@ -25,8 +82,7 @@ pub(super) fn start_session_controls(rt: &tokio::runtime::Runtime, input: Viewer
             }
         }
     }), rt.handle());
-    // writer_tx 只负责切换写入目标。Some 交付新控制流、锁定键能力和该连接专用的消息队列，
-    // None 解除绑定，发送端全部释放才结束写任务。断线期间共享队列仍可接收设置变更。
+    // 解绑只暂停发送，断线期间共享队列仍可接收设置变更。
     let (writer_tx, writer_rx) = mpsc::unbounded_channel();
     tasks.spawn_on(crate::session_log::task(run_control_writer(writer_rx, ctrl_rx, input_epoch, trace)), rt.handle());
     Ok(SessionControls {
@@ -43,7 +99,7 @@ pub(super) fn start_session_controls(rt: &tokio::runtime::Runtime, input: Viewer
 // writer_rx 切换网络写流，ctrl_rx 接收窗口消息；input_epoch 用于计算积压时间，trace 记录配置写入结果。
 // 整个窗口只运行一个写循环，解绑后继续等待下一条流，避免两个任务同时消费输入。
 async fn run_control_writer(
-    mut writer_rx: mpsc::UnboundedReceiver<Option<WriterBinding>>,
+    mut writer_rx: mpsc::UnboundedReceiver<WriterCommand>,
     mut ctrl_rx: mpsc::UnboundedReceiver<StampedMsg>,
     input_epoch: Instant,
     trace: ViewerTrace,
@@ -55,33 +111,35 @@ async fn run_control_writer(
     let mut carried: Vec<StampedMsg> = Vec::with_capacity(8);
     let mut batch: Vec<StampedMsg> = Vec::with_capacity(16);
     let mut wire: Vec<u8> = Vec::with_capacity(256);
-    // writer_rx 的外层 Option 表示通道是否还存在，内层 Option 表示当前是否绑定了连接。
     // 多个分支同时就绪时按顺序处理，先切换连接，再处理能力和连接专属消息，最后处理窗口输入。
     // carried 暂存断线时保留的设置，batch 和 wire 分别复用消息批次与编码缓冲区。
     loop {
         tokio::select! {
             biased;
             w = writer_rx.recv() => match w {
-                Some(Some((mut stream, mut lock_keys, mut conn_ctrl_rx))) => {
-                    // 新连接不继承旧连接的锁定键权限及鼠标节流状态。
+                Some(WriterCommand::Bind { binding: (mut stream, mut lock_keys, mut conn_ctrl_rx), reply }) => {
                     set_lock_keys_supported(0);
                     pacer = MousePacer::default();
-                    // 先写入断线期间保留的设置和新连接的待发消息，成功后再发布锁定键能力。
-                    if !write_pending_controls_on_bind(
+                    current = None;
+                    active_lock_keys = None;
+                    let write = write_pending_controls_on_bind(
                         &mut stream, &mut ctrl_rx, &mut conn_ctrl_rx, &mut carried, &mut batch, &mut wire, &trace,
-                    ).await {
+                    );
+                    let Some(reply) = prepare_binding(reply, write).await else { continue };
+                    // 先装入写流，但在管理器确认前不读取共享输入，也不发布锁定键能力。
+                    current = Some((stream, Some(conn_ctrl_rx)));
+                    trace.record(|| tracing::debug!(target: "control", "Control writer bound"));
+                    if !confirm_binding(reply).await {
                         current = None;
-                        active_lock_keys = None;
                         continue;
                     }
-                    trace.record(|| tracing::debug!(target: "control", "Control writer bound"));
-                    current = Some((stream, Some(conn_ctrl_rx)));
+                    carried.clear();
                     set_lock_keys_supported(*lock_keys.borrow_and_update());
                     active_lock_keys = Some(lock_keys);
                     continue;
                 }
                 // 暂时解绑时保留写任务，清空与旧线路绑定的能力和输入节流状态。
-                Some(None) => {
+                Some(WriterCommand::Unbind) => {
                     set_lock_keys_supported(0);
                     active_lock_keys = None;
                     pacer = MousePacer::default();
@@ -207,12 +265,16 @@ async fn write_pending_controls_on_bind(
     wire: &mut Vec<u8>,
     trace: &ViewerTrace,
 ) -> bool {
-    let _ = stream.set_priority(100);
+    // 即使没有待补发消息，已关闭的流也不能确认绑定。
+    if stream.set_priority(100).is_err() {
+        return false;
+    }
     // Windows 还要同步重置指针状态，避免清空队列时产生跨连接的拖动。
     #[cfg(windows)]
     window::reset_pointer_and_drain(|| drain_stale_inputs_for_reconnect(ctrl_rx, batch));
     #[cfg(not(windows))]
     drain_stale_inputs_for_reconnect(ctrl_rx, batch);
+    carried.append(batch);
     // 新连接可能在绑定前已请求关键帧。这些消息必须保留，排列在先前积累的设置之后。
     while let Ok(message) = conn_ctrl_rx.try_recv() {
         batch.push(StampedMsg::plain(message));
@@ -222,7 +284,7 @@ async fn write_pending_controls_on_bind(
     }
     wire.clear();
     let controls = logged_controls(trace, carried.iter().chain(batch.iter()));
-    encode_stamped_batch(wire, carried.drain(..).chain(batch.drain(..)));
+    encode_stamped_batch(wire, carried.iter().map(|item| StampedMsg::plain(item.msg.clone())).chain(batch.drain(..)));
     let sent = stream.write_all(wire).await.is_ok();
     report_controls(trace, controls, sent);
     sent
@@ -257,4 +319,48 @@ fn prepare_window_input_batch(
     // 先合并连续移动，再按发送间隔节流。按键和点击仍保持原顺序。
     coalesce_ctrl(batch);
     pacer.pace(batch, Instant::now());
+}
+
+#[cfg(test)]
+mod binding_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn failed_write_never_grants_commit() {
+        let (reply, ready) = oneshot::channel();
+        assert!(prepare_binding(reply, std::future::ready(false)).await.is_none());
+        assert_eq!(wait_for_binding(ready, Duration::from_secs(1)).await.unwrap_err(), BindError::WriteFailed);
+    }
+
+    #[tokio::test]
+    async fn writer_exit_is_distinct_from_timeout() {
+        let (reply, ready) = oneshot::channel();
+        drop(reply);
+        assert_eq!(wait_for_binding(ready, Duration::from_secs(1)).await.unwrap_err(), BindError::WriterStopped);
+    }
+
+    #[tokio::test]
+    async fn timeout_cancels_blocked_write() {
+        let (reply, ready) = oneshot::channel();
+        let writer = prepare_binding(reply, std::future::pending());
+        let (result, prepared) = tokio::join!(wait_for_binding(ready, Duration::ZERO), writer);
+        assert_eq!(result.unwrap_err(), BindError::Timeout);
+        assert!(prepared.is_none());
+    }
+
+    #[tokio::test]
+    async fn only_explicit_commit_releases_input() {
+        for accept in [false, true] {
+            let (reply, ready) = oneshot::channel();
+            let writer = tokio::spawn(confirm_binding(reply));
+            let commit = wait_for_binding(ready, Duration::from_secs(1)).await.unwrap();
+            assert!(!writer.is_finished());
+            if accept {
+                commit.send(()).unwrap();
+            } else {
+                drop(commit);
+            }
+            assert_eq!(writer.await.unwrap(), accept);
+        }
+    }
 }
