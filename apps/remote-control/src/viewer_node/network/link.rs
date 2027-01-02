@@ -25,12 +25,6 @@ pub(in crate::viewer_node) struct Link {
 impl Link {
     // 消费拨号计划和首选中转，读取 options 指定的身份并保存本机回调；密钥读取或长度校验失败则终止启动。
     pub(in crate::viewer_node) fn initialize_session_identity(options: &ViewerOptions, plan: DialPlan, primary: Vec<RelayUrl>, node_request: NodeRequest) -> Result<Self> {
-        // 父管道的第一行是私有屏幕授权。普通托管窗口不能占用 stdin。
-        if options.private_display {
-            let grant = std::io::stdin().lines().next().transpose()?.ok_or_else(|| anyhow!("missing private display grant"))?;
-            ensure!(grant.parse::<EndpointId>().is_ok(), "invalid private display grant");
-            *local().child_grant.lock().unwrap() = Some(grant);
-        }
         // Runtime 已有设备身份。密钥丢失时直接失败，禁止在 Viewer 中另建身份。
         let mut bytes = std::fs::read(&options.key)?;
         let device = SecretKey::from_bytes(bytes.as_slice().try_into().map_err(|_| anyhow!("invalid device key length"))?);

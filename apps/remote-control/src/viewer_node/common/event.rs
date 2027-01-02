@@ -1,6 +1,40 @@
 //! Viewer 与 SDK 之间的单行状态协议。诊断日志不写入状态流。
 
-use super::{FirstFrameMetrics, format_rtt_wire, net, path_kind_code};
+use crate::net;
+
+#[derive(Clone, Copy, Debug)]
+// 首帧实际呈现后冻结的启动指标，供工具栏重复读取。
+pub(in crate::viewer_node) struct FirstFrameMetrics {
+    // 网络拨号总毫秒数。
+    pub(in crate::viewer_node) dial_ms: u64,
+    // 从 QUIC 连通到实际显示第一帧的毫秒数。
+    pub(in crate::viewer_node) conn_to_frame_ms: u64,
+    // 从启动计时起点到实际显示第一帧的毫秒数。
+    pub(in crate::viewer_node) viewer_total_ms: u64,
+    // 建连时的线路类型，可能与首帧所在路径不同。
+    pub(in crate::viewer_node) init_path: net::PathKind,
+    // 建连时测得的往返毫秒数。
+    pub(in crate::viewer_node) init_rtt_ms: f64,
+}
+
+// 返回 SDK 约定的稳定路径标识，界面语言变化不会改变字段值。
+pub(in crate::viewer_node) fn path_kind_code(kind: net::PathKind) -> &'static str {
+    match kind {
+        net::PathKind::None => "none",
+        net::PathKind::Direct => "direct",
+        net::PathKind::Relay => "relay",
+        net::PathKind::Public => "public",
+    }
+}
+
+// 将有效 RTT 格式化到十分之一毫秒；不可用时返回协议占位符，避免与零延迟混淆。
+pub(in crate::viewer_node) fn format_rtt_wire(kind: net::PathKind, rtt_ms: f64) -> String {
+    if kind == net::PathKind::None || !rtt_ms.is_finite() || rtt_ms <= 0.0 {
+        "-".to_string()
+    } else {
+        format!("{rtt_ms:.1}")
+    }
+}
 
 // SDK 可观察的连接事件；握手完成和首帧真正呈现是两个不同的时刻。
 pub(crate) enum ViewEvent {
@@ -73,27 +107,27 @@ fn status_detail(detail: &str) -> String {
 }
 
 // 输出调用方已准备好的状态负载，不再改写字段。
-pub(super) fn status(s: &str) {
+pub(in crate::viewer_node) fn status(s: &str) {
     println!("@status {s}");
 }
 
 // 将关闭原因封装为事件，复用统一的字段清洗规则。
-pub(super) fn closed_status(why: String) {
+pub(in crate::viewer_node) fn closed_status(why: String) {
     emit_event(ViewEvent::Closed(why));
 }
 
 // 将路径类型和毫秒往返时间编码成两个制表符分隔的字段。
-pub(super) fn route_status(kind: net::PathKind, rtt: f64) {
+pub(in crate::viewer_node) fn route_status(kind: net::PathKind, rtt: f64) {
     println!("@status route\t{}\t{}", path_kind_code(kind), format_rtt_wire(kind, rtt));
 }
 
 // 启动错误可能包含多行上下文，输出前统一清洗字段。
-pub(super) fn failed_status(detail: &str) {
+pub(in crate::viewer_node) fn failed_status(detail: &str) {
     println!("@status failed\t{}", status_detail(detail));
 }
 
 // 首帧事件同时携带首拨和首次呈现时的线路，两者可能已经不同。
-pub(super) fn first_frame_status(metrics: &FirstFrameMetrics, frame_path: net::PathKind, frame_rtt_ms: f64, flags_str: &str) {
+pub(in crate::viewer_node) fn first_frame_status(metrics: &FirstFrameMetrics, frame_path: net::PathKind, frame_rtt_ms: f64, flags_str: &str) {
     println!(
         "@status first_frame\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
         metrics.dial_ms,

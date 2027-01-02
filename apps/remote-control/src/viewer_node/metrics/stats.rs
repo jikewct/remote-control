@@ -1,9 +1,11 @@
 use crate::viewer_node::{
     Arc, Connection, Duration, FirstFrameMetrics, Instant, Mutex, NodeRequest, Ordering, PathBuf, Result, RxCounters,
-    Shared, SocketAddr, ViewerOptions, WindowState, bail, format_rtt_wire, is_en, log, net, network, path_kind_code,
+    ViewerTrace, SocketAddr, ViewerOptions, WindowState, bail, format_rtt_wire, is_en, log, net, network, path_kind_code,
     percentile, route_status, toolbar, window,
 };
-use crate::viewer_node::video::hint_text;
+use super::SessionMetrics;
+use crate::viewer_node::common::{PresentationState, SessionLifecycle, hint_text};
+use crate::viewer_node::network::ConnectionStatus;
 use crate::viewer_node::network::{privacy_rebind, rejoin_for};
 
 /// 安全注意序列请求失败的提示保留时长，不永久占用主机状态区域。
@@ -187,12 +189,22 @@ impl StatsOptions {
     }
 }
 
-// 从 sh、wstate、counters 采集会话、窗口和接收信息，使用 encoder 标记数据来源。
+/// 统计任务只观察当前线路，不能发布连接或替换控制流。
+pub(in crate::viewer_node) struct StatsState {
+    pub metrics: Arc<SessionMetrics>,
+    pub connection: Arc<ConnectionStatus>,
+    pub lifecycle: Arc<SessionLifecycle>,
+    pub presentation: Arc<PresentationState>,
+    pub trace: ViewerTrace,
+    pub node_request: NodeRequest,
+    pub counters: Arc<Mutex<RxCounters>>,
+}
+
+// 从 sh、wstate 采集会话、窗口和接收信息，使用 encoder 标记数据来源。
 // 按 options 更新工具栏、写入可选 CSV 并处理自动退出，文件操作错误返回给统计任务。
 pub(in crate::viewer_node) async fn stats_loop(
-    sh: Arc<Shared>,
+    sh: StatsState,
     wstate: Arc<WindowState>,
-    counters: Arc<Mutex<RxCounters>>,
     encoder: String,
     options: StatsOptions,
 ) -> Result<()> {
@@ -271,15 +283,15 @@ pub(in crate::viewer_node) async fn stats_loop(
         let host = host_opt.unwrap_or_default();
         let has_host = !host_seq_str.is_empty();
         let inp = std::mem::take(&mut *sh.metrics.input_rtt.lock().unwrap());
-        let k = std::mem::take(&mut *counters.lock().unwrap());
+        let k = std::mem::take(&mut *sh.counters.lock().unwrap());
         let (path, path_addr, path_rtt) = net::selected_path(&conn);
         if path_addr != last_path {
             log!("path now {path_addr} ({path_rtt:.0} ms); open: {}", net::describe_paths(&conn));
             // path_addr 仅用于检测变化；日志通过选中路径重新提取脱敏后的地址。
             if let Some((previous, _)) = last_reported_route {
-                sh.context.trace.record(|| tracing::info!(target: "route", previous = path_kind_code(previous),
+                sh.trace.record(|| tracing::info!(target: "route", previous = path_kind_code(previous),
                     current = path_kind_code(path), rtt_ms = %format_rtt_wire(path, path_rtt), "Connection route changed"));
-                network::log_selected_route(&sh.context.trace, &conn);
+                network::log_selected_route(&sh.trace, &conn);
             }
             last_path = path_addr;
         }
@@ -296,7 +308,7 @@ pub(in crate::viewer_node) async fn stats_loop(
             last_reported_route = Some(route_key);
             route_status(path, path_rtt);
         }
-        direct_report.observe(&conn, &sh.context.node_request);
+        direct_report.observe(&conn, &sh.node_request);
         let ms = |us: u32| us as f64 / 1000.0;
         let (host_ms, local_ms) = (percentile(&r.host_ms, 50.0), percentile(&r.local_ms, 50.0));
         // 从整帧往返时间减去估算的确认回程，结果至少取路径 RTT 的一半；这是估计值。
@@ -344,9 +356,9 @@ pub(in crate::viewer_node) async fn stats_loop(
         );
         let raw_hint = sh.presentation.hint.load(Ordering::Relaxed);
         // 只复用每秒的统计快照。静态桌面没有新帧很常见，持续收到完整帧却不再呈现才报警。
-        let interval = if sh.context.trace.enabled(tracing::Level::TRACE) { 5 } else { 30 };
+        let interval = if sh.trace.enabled(tracing::Level::TRACE) { 5 } else { 30 };
         if t % interval == 0 {
-            sh.context.trace.record(|| tracing::debug!(target: "performance", path = path_kind_code(path), rtt_ms = %format_rtt_wire(path, path_rtt),
+            sh.trace.record(|| tracing::debug!(target: "performance", path = path_kind_code(path), rtt_ms = %format_rtt_wire(path, path_rtt),
                 fps = r.presented, bitrate_mbps = %format_args!("{mbps:.2}"), lost = k.lost, ready_frames = k.ready_frames,
                 decode_errors = r.errors, resolution = %stream.map_or_else(|| "unknown".into(), |(w, h)| format!("{w}x{h}")), paused, window_ms, "Session statistics"));
         }
@@ -358,13 +370,13 @@ pub(in crate::viewer_node) async fn stats_loop(
             no_present_ticks = 0;
             if !monitoring { stalled_since = None; }
             if r.presented > 0 && let Some(start) = stalled_since.take() {
-                sh.context.trace.record(|| tracing::info!(target: "performance", elapsed_ms = Instant::now().duration_since(start).as_millis(), "Presentation resumed"));
+                sh.trace.record(|| tracing::info!(target: "performance", elapsed_ms = Instant::now().duration_since(start).as_millis(), "Presentation resumed"));
             }
         } else {
             no_present_ticks += 1;
             if no_present_ticks == 3 && stalled_since.is_none() {
                 stalled_since = Some(Instant::now());
-                sh.context.trace.record(|| tracing::warn!(target: "performance", ready_frames = k.ready_frames, decode_errors = r.errors, "Frames received without presentation"));
+                sh.trace.record(|| tracing::warn!(target: "performance", ready_frames = k.ready_frames, decode_errors = r.errors, "Frames received without presentation"));
             }
         }
         let hint = hint_text(raw_hint);

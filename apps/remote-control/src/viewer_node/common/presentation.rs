@@ -1,4 +1,4 @@
-use crate::viewer_node::{AtomicBool, Mutex, Ordering, tr};
+use crate::viewer_node::{AtomicBool, AtomicU8, Instant, Mutex, Ordering, PathBuf, tr};
 
 /// 快速读取只看原子值；改变暂停状态与发送 SDK 事件必须按同一顺序完成，防止刚被取消的旧读任务覆盖新状态。
 #[derive(Default)]
@@ -176,4 +176,20 @@ pub(in crate::viewer_node) fn hint_text(what: u8) -> Option<(&'static str, Vec<(
         ),
         _ => return None,
     })
+}
+
+/// 主机批准、暂停、画面提示及脚本截图均属于当前窗口。
+#[derive(Default)]
+// 画面相关的异步通知。控制读任务写入，窗口、渲染与统计任务按需读取。
+pub(in crate::viewer_node) struct PresentationState {
+    // 下一次保存画面时使用的本机路径，由渲染端消费。
+    pub shot: Mutex<Option<PathBuf>>,
+    // 远端是否正在等待用户确认，影响握手等待上限。
+    pub waiting: AtomicBool,
+    // 带读任务代次校验的暂停状态。
+    pub paused: PauseStatus,
+    // 主机当前提示码，用来判断是否可以等待真实视频。
+    pub hint: AtomicU8,
+    // 最近一次安全注意序列失败的时刻，提示可自动过期。
+    pub no_sas: Mutex<Option<Instant>>,
 }

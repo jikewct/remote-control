@@ -18,7 +18,11 @@ use std::{
 use anyhow::Result;
 use tokio::sync::watch;
 
-use super::{Shared, maybe_request_key, note_first_present, require_h264, send_rx_event};
+#[cfg(feature = "viewer-node")]
+use super::video::RenderState;
+#[cfg(not(feature = "viewer-node"))]
+use super::Shared as RenderState;
+use super::{maybe_request_key, note_first_present, require_h264, send_rx_event};
 use crate::{
     codec::{Decoder, Picture, PixelFormat},
     cursor::CursorImage,
@@ -338,7 +342,7 @@ impl MinimizeThrottle {
 }
 
 fn record_present(
-    sh: &Shared,
+    sh: &RenderState,
     frames: &FrameQueue,
     ack: PresentAck,
     last_shown: &mut Option<Instant>,
@@ -368,7 +372,7 @@ fn record_present(
 }
 
 /// Decodes frames from `frames` and hands the newest picture to `window.rs` until quit.
-pub(super) fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, _win: Handle) -> Result<()> {
+pub(super) fn render_loop(sh: &RenderState, frames: Arc<FrameQueue>, _win: Handle) -> Result<()> {
     // 平台渲染器同时服务两种构建，进入循环前一次性借用所需状态。
     #[cfg(feature = "viewer-node")]
     let (metrics, lifecycle, connection, controls) = (&sh.metrics, &sh.lifecycle, &sh.connection, &sh.controls);

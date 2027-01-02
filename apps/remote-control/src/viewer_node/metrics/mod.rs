@@ -1,9 +1,10 @@
 //! 窗口内的首帧计时和周期采样。统计任务读取样本并生成日志、面板与 CSV。
 
 mod stats;
-pub(super) use stats::{StatsOptions, stats_loop};
+pub(super) use stats::{StatsOptions, StatsState, stats_loop};
 
-use crate::viewer_node::{AtomicBool, Connection, Duration, HostStats, Instant, Mutex, Once, Ordering, ViewerTrace, event, log, net};
+use crate::viewer_node::common::{FirstFrameMetrics, first_frame_status, format_rtt_wire, path_kind_code};
+use crate::viewer_node::{AtomicBool, Connection, Duration, HostStats, Instant, Mutex, Once, Ordering, ViewerTrace, log, net};
 
 // 周期性统计和一次性启动计时分开保存，取走周期样本不会重置首帧。
 pub(super) struct SessionMetrics {
@@ -97,7 +98,7 @@ impl SessionMetrics {
             format_rtt_log(frame_path, frame_rtt_ms),
             format_dial_funnel(&self.startup.initial.funnel, self.startup.initial.retried),
         );
-        event::first_frame_status(&metrics, frame_path, frame_rtt_ms, &flags_str);
+        first_frame_status(&metrics, frame_path, frame_rtt_ms, &flags_str);
     }
 }
 
@@ -143,21 +144,6 @@ pub(super) struct InitialDial {
     pub(super) retried: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
-// 首帧实际呈现后冻结的启动指标，供工具栏重复读取。
-pub(super) struct FirstFrameMetrics {
-    // 网络拨号总毫秒数。
-    pub(super) dial_ms: u64,
-    // 从 QUIC 连通到实际显示第一帧的毫秒数。
-    pub(super) conn_to_frame_ms: u64,
-    // 从启动计时起点到实际显示第一帧的毫秒数。
-    pub(super) viewer_total_ms: u64,
-    // 建连时的线路类型，可能与首帧所在路径不同。
-    pub(super) init_path: net::PathKind,
-    // 建连时测得的往返毫秒数。
-    pub(super) init_rtt_ms: f64,
-}
-
 // 记录启动过程的里程碑，跨服务交接保留第一次成功的时间。
 pub(super) struct StartupTiming {
     // 首拨完成时的只读快照。
@@ -187,16 +173,6 @@ impl StartupTiming {
     }
 }
 
-// 返回 SDK 约定的稳定路径标识，界面语言变化不会改变字段值。
-pub(super) fn path_kind_code(kind: net::PathKind) -> &'static str {
-    match kind {
-        net::PathKind::None => "none",
-        net::PathKind::Direct => "direct",
-        net::PathKind::Relay => "relay",
-        net::PathKind::Public => "public",
-    }
-}
-
 // 日志面向人阅读，未测得的往返时间标记为待定，亚毫秒样本保留量级。
 pub(super) fn format_rtt_log(kind: net::PathKind, rtt_ms: f64) -> String {
     if kind == net::PathKind::None || !rtt_ms.is_finite() || rtt_ms <= 0.0 {
@@ -205,15 +181,6 @@ pub(super) fn format_rtt_log(kind: net::PathKind, rtt_ms: f64) -> String {
         "<1 ms".to_string()
     } else {
         format!("{rtt_ms:.0} ms")
-    }
-}
-
-// 将有效 RTT 格式化到十分之一毫秒；不可用时返回协议占位符，避免与零延迟混淆。
-pub(super) fn format_rtt_wire(kind: net::PathKind, rtt_ms: f64) -> String {
-    if kind == net::PathKind::None || !rtt_ms.is_finite() || rtt_ms <= 0.0 {
-        "-".to_string()
-    } else {
-        format!("{rtt_ms:.1}")
     }
 }
 

@@ -12,4 +12,5 @@ pub(super) use connect::{PreparedViewer, StartupContext};
 use dial_task::{DialAttempt, InitialDialTask};
 use handshake::HandshakingSession;
 use presentation::{InitialDisplaySettings, PreparedDisplay};
-pub(super) use presentation::{ViewerInput, ViewerPresentation};
+use super::control::ViewerInput;
+pub(super) use presentation::ViewerPresentation;

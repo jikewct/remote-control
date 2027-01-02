@@ -1,5 +1,6 @@
 //! 验证脚本和原生工具栏共用输入队列、画质、音频和选屏接口。
-use crate::viewer_node::{CtrlTx, Duration, FrameQueue, Msg, PathBuf, SessionMetrics, Shared, log, window};
+use crate::viewer_node::common::{PresentationState, SessionLifecycle};
+use crate::viewer_node::{Arc, CtrlTx, Duration, FrameQueue, Msg, PathBuf, SessionMetrics, log, window};
 
 /// 向 ctrl 发送多个归一化坐标，读取 metrics 中的实际落点并记录最大误差，不产生用户输入文本。
 async fn run_probe(ctrl: &CtrlTx, metrics: &SessionMetrics) {
@@ -34,16 +35,25 @@ async fn run_probe(ctrl: &CtrlTx, metrics: &SessionMetrics) {
     log!("probe worst error {worst:.2}% of the picture size");
 }
 
-/// 轮询 path 的新增完整行，使用 sh 分发控制并通过 frames 唤醒渲染；会话停止后结束。
-pub(in crate::viewer_node) async fn script_loop(sh: &Shared, frames: &FrameQueue, path: &std::path::Path) {
+/// 脚本沿用普通输入队列的只读检查，截图通过画面状态和帧队列交给渲染线程。
+pub(in crate::viewer_node) struct ScriptState {
+    pub ctrl: CtrlTx,
+    pub lifecycle: Arc<SessionLifecycle>,
+    pub presentation: Arc<PresentationState>,
+    pub metrics: Arc<SessionMetrics>,
+    pub frames: Arc<FrameQueue>,
+}
+
+// 轮询新增完整行，会话停止后退出。
+pub(in crate::viewer_node) async fn script_loop(sh: ScriptState, path: PathBuf) {
     let mut done = 0usize;
     while !sh.lifecycle.is_stopping() {
         tokio::time::sleep(Duration::from_millis(100)).await;
-        let Ok(text) = std::fs::read_to_string(path) else { continue };
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
         // 文件尾可能只写入了半条命令，必须等换行符到达后才计入已处理行数。
         let lines: Vec<&str> = text.split_inclusive('\n').filter(|l| l.ends_with('\n')).collect();
         for line in lines.iter().skip(done) {
-            script_line(sh, frames, line.trim()).await;
+            script_line(&sh, line.trim()).await;
         }
         done = done.max(lines.len());
     }
@@ -78,26 +88,26 @@ fn picture_line(f: &[&str]) -> bool {
 }
 
 // 将单行指令转换成控制消息或本地窗口请求。路径和键码只在执行时使用，不写入动作日志。
-async fn script_line(sh: &Shared, frames: &FrameQueue, line: &str) {
+async fn script_line(sh: &ScriptState, line: &str) {
     let f: Vec<&str> = line.split_whitespace().collect();
     // 坐标输入限定在零到一，转换为协议使用的无符号十六位范围。
     let pos = |i: usize| f.get(i)?.parse::<f64>().ok().map(|v| (v.clamp(0.0, 1.0) * 65535.0).round() as u16);
     let pause = || tokio::time::sleep(Duration::from_millis(40));
     let command = f.first().copied();
     // 在构造控制消息前拦截只读窗口的交互命令，公共控制出口还会再次检查权限。
-    if sh.controls.ctrl.view_only && matches!(command, Some("move" | "click" | "keys" | "sas" | "probe" | "privacy")) {
+    if sh.ctrl.view_only && matches!(command, Some("move" | "click" | "keys" | "sas" | "probe" | "privacy")) {
         log!("script: input disabled in view-only session");
         return;
     }
     let ok = match command {
         Some(cmd @ ("move" | "click")) => match (pos(1), pos(2)) {
             (Some(x), Some(y)) => {
-                let _ = sh.controls.ctrl.send(Msg::MouseMove { x, y });
+                let _ = sh.ctrl.send(Msg::MouseMove { x, y });
                 if cmd == "click" {
                     pause().await;
-                    let _ = sh.controls.ctrl.send(Msg::MouseButton { button: 0, down: true });
+                    let _ = sh.ctrl.send(Msg::MouseButton { button: 0, down: true });
                     pause().await;
-                    let _ = sh.controls.ctrl.send(Msg::MouseButton { button: 0, down: false });
+                    let _ = sh.ctrl.send(Msg::MouseButton { button: 0, down: false });
                 }
                 true
             }
@@ -108,11 +118,11 @@ async fn script_line(sh: &Shared, frames: &FrameQueue, line: &str) {
             let scans: Vec<u16> =
                 f[1..].iter().filter_map(|s| u16::from_str_radix(s.trim_start_matches("0x"), 16).ok()).collect();
             for &scan in &scans {
-                let _ = sh.controls.ctrl.send(Msg::Key { scan, down: true });
+                let _ = sh.ctrl.send(Msg::Key { scan, down: true });
                 pause().await;
             }
             for &scan in scans.iter().rev() {
-                let _ = sh.controls.ctrl.send(Msg::Key { scan, down: false });
+                let _ = sh.ctrl.send(Msg::Key { scan, down: false });
                 pause().await;
             }
             !scans.is_empty()
@@ -120,13 +130,13 @@ async fn script_line(sh: &Shared, frames: &FrameQueue, line: &str) {
         Some("shot") if f.len() >= 2 => {
             // 保留指令之后的全部文本，允许截图路径包含空格。
             *sh.presentation.shot.lock().unwrap() = Some(PathBuf::from(line["shot".len()..].trim()));
-            frames.wake();
+            sh.frames.wake();
             true
         }
         // 先释放已按下的键，再请求远端发送安全注意序列。
         Some("sas") => {
-            let _ = sh.controls.ctrl.send(Msg::ReleaseAll);
-            let _ = sh.controls.ctrl.send(Msg::SendSas);
+            let _ = sh.ctrl.send(Msg::ReleaseAll);
+            let _ = sh.ctrl.send(Msg::SendSas);
             true
         }
         // 脚本的显示器编号从 1 开始，内部索引从 0 开始；固定显示器的分屏不响应切屏命令。
@@ -144,7 +154,7 @@ async fn script_line(sh: &Shared, frames: &FrameQueue, line: &str) {
             key.is_some()
         }
         Some("probe") => {
-            run_probe(&sh.controls.ctrl, &sh.metrics).await;
+            run_probe(&sh.ctrl, &sh.metrics).await;
             true
         }
         // 修改共享音频配置，后续由控制写任务发送，子窗口不接管主窗口的音频偏好。

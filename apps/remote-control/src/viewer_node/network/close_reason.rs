@@ -13,7 +13,7 @@ fn only_voluntary_window_close_signals_user_exit() {
 }
 
 // 返回按当前语言选择的主机无响应提示。
-pub(super) fn silent_text() -> &'static str {
+pub(in crate::viewer_node) fn silent_text() -> &'static str {
     tr("对方没有回应，连接已断开", "Remote PC stopped responding; disconnected")
 }
 
@@ -26,7 +26,7 @@ fn peer_close_text(code: u64, reason: &[u8]) -> String {
 }
 
 /// 将连接错误映射为可显示的断开原因；无需提示的本地关闭允许返回 None。
-pub(super) fn why_closed(e: &iroh::endpoint::ConnectionError) -> Option<String> {
+pub(in crate::viewer_node) fn why_closed(e: &iroh::endpoint::ConnectionError) -> Option<String> {
     use iroh::endpoint::ConnectionError;
     if let Some(failure) = private_capture_failure(e) {
         return Some(failure.text().into());
@@ -73,7 +73,7 @@ pub(in crate::viewer_node) fn is_handoff_close(conn: &Connection) -> bool {
 }
 
 // 给协议关闭码短暂到达时间，返回明确的布局、授权或终止原因；无明确拒绝时返回 None。
-pub(super) async fn check_terminal_refusal(conn: &Connection) -> Option<ConnectionError> {
+pub(in crate::viewer_node) async fn check_terminal_refusal(conn: &Connection) -> Option<ConnectionError> {
     if conn.close_reason().is_none() {
         let _ = tokio::time::timeout(Duration::from_millis(300), conn.closed()).await;
     }
@@ -83,7 +83,7 @@ pub(super) async fn check_terminal_refusal(conn: &Connection) -> Option<Connecti
 
 #[derive(Debug, PartialEq, Eq)]
 // 终止重连后给窗口的指令，两个分支都携带用户可读原因。
-pub(super) enum ReconnectRefusal {
+pub(in crate::viewer_node) enum ReconnectRefusal {
     // 分屏目标不可用时立即退出，避免保留无效窗口。
     CloseImmediately(String),
     // 其余拒绝先展示原因，再关闭窗口。
@@ -91,7 +91,7 @@ pub(super) enum ReconnectRefusal {
 }
 
 // 根据是否分屏、关闭原因和隐私错误决定立即退出还是保留短暂提示。
-pub(super) fn reconnect_refusal_action(detached: bool, reason: &ConnectionError, privacy_err: Option<&str>) -> ReconnectRefusal {
+pub(in crate::viewer_node) fn reconnect_refusal_action(detached: bool, reason: &ConnectionError, privacy_err: Option<&str>) -> ReconnectRefusal {
     let why = refusal(reason.clone(), privacy_err).unwrap_or_else(|| tr("对方结束了会话", "Session ended by remote PC").to_owned());
     if detached && (terminal_close_code(reason) == Some(crate::proto::CLOSE_DISPLAY_UNAVAILABLE) || private_capture_failure(reason).is_some()) {
         ReconnectRefusal::CloseImmediately(why)
@@ -119,7 +119,7 @@ pub(in crate::viewer_node) fn privacy_rebind(reason: &ConnectionError) -> bool {
 // 显示布局或驱动可能在父窗口列表不变时自行恢复。
 // 同一授权允许额外重试两次，之后等待父窗口发布新版本。
 // 按授权版本 attempt 统计布局繁忙次数，必要时更新已消费版本 bound；返回真表示已按授权规则处理。
-pub(super) fn park_refused_scope(reason: &ConnectionError, attempt: u64, bound: &mut u64, retries: &mut (u64, u8)) -> bool {
+pub(in crate::viewer_node) fn park_refused_scope(reason: &ConnectionError, attempt: u64, bound: &mut u64, retries: &mut (u64, u8)) -> bool {
     match classify_close(Some(reason)) {
         CloseAction::LayoutBusy => {
             if retries.0 != attempt {
@@ -166,10 +166,13 @@ pub(in crate::viewer_node) enum PrivateCaptureFailure {
 
 impl PrivateCaptureFailure {
     // 返回与采集故障阶段对应的本地化提示。
-    pub(super) fn text(self) -> &'static str {
+    pub(in crate::viewer_node) fn text(self) -> &'static str {
         match self {
-            Self::Unavailable => capture_unavailable_text(),
-            Self::Interrupted => capture_interrupted_text(),
+            Self::Unavailable => tr(
+                "已找到指定的虚拟屏，但被控端未能开始抓取这块屏的画面",
+                "The requested virtual display was found, but the host could not start capturing it",
+            ),
+            Self::Interrupted => tr("被控端对这块虚拟屏的画面采集已中断", "The host stopped capturing the requested virtual display"),
         }
     }
 }

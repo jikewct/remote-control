@@ -174,7 +174,7 @@ fn private_start_failure(display: &str, pid: u32) -> &'static str {
             let _ = f.take(64 * 1024).read_to_end(&mut buf);
             let marker = format!("@popout-capture-failed {pid}");
             if String::from_utf8_lossy(&buf).lines().any(|line| line == marker) {
-                return capture_unavailable_text();
+                return crate::viewer_node::network::PrivateCaptureFailure::Unavailable.text();
             }
         }
     }
@@ -353,17 +353,4 @@ pub(crate) fn with_present_epoch(f: impl FnOnce(u64)) {
     let state = local();
     let _guard = state.present.lock().unwrap();
     f(state.picture_epoch.load(Ordering::Acquire));
-}
-
-// 返回当前语言下无法开始采集的提示，供私有分屏失败路径使用。
-pub(in crate::viewer_node) fn capture_unavailable_text() -> &'static str {
-    tr(
-        "已找到指定的虚拟屏，但被控端未能开始抓取这块屏的画面",
-        "The requested virtual display was found, but the host could not start capturing it",
-    )
-}
-
-// 返回采集已开始但随后中断的提示，与首次不可用分开处理。
-pub(in crate::viewer_node) fn capture_interrupted_text() -> &'static str {
-    tr("被控端对这块虚拟屏的画面采集已中断", "The host stopped capturing the requested virtual display")
 }

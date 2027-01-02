@@ -1,9 +1,11 @@
 use crate::viewer_node::{
     Arc, Connection, CtrlTx, Endpoint, FrameQueue, HashSet, Instant, MonitorDesc, Msg, Mutex, Ordering, RecvStream,
-    Shared, clear_private_popout, local, log, mpsc, now_us, popout_picture_wait, publish_popout_scope, read_msg, status,
+    NodeRequest, SessionMetrics, ViewerTrace, clear_private_popout, local, log, mpsc, now_us, popout_picture_wait, publish_popout_scope, read_msg, status,
     toolbar, tr, watch, window,
 };
-use crate::viewer_node::{network::watch_public_pause, video::hint_text};
+use super::ControlState;
+use crate::viewer_node::common::{PresentationState, hint_text};
+use crate::viewer_node::network::{ConnectionStatus, watch_public_pause};
 
 /// 按稳定标识在最新显示器列表中查找固定目标，屏幕次序变化不影响结果。
 fn still_there(list: &[crate::proto::MonitorDesc], pinned: &str) -> bool {
@@ -178,22 +180,33 @@ impl DpiRestore {
 }
 
 
-// 将 recv 的控制读取和可选暂停探测加入 tasks，由 rt 驱动；sh 与 frames 关联当前窗口。
+/// 每轮控制读任务的窗口资源。只传入所需配置，不能访问会话停止权或控制写流的绑定通道。
+pub(in crate::viewer_node) struct ControlReader {
+    pub controls: Arc<ControlState>,
+    pub presentation: Arc<PresentationState>,
+    pub connection: Arc<ConnectionStatus>,
+    pub metrics: Arc<SessionMetrics>,
+    pub trace: ViewerTrace,
+    pub node_request: NodeRequest,
+    pub desktop_resolution: Option<(u16, u16)>,
+    pub frames: Arc<FrameQueue>,
+}
+
+// 将 recv 的控制读取和可选暂停探测加入 tasks，由 rt 驱动。
 // clip 暂存剪贴板，info_tx 通知握手，pause_route 控制探路，input 限制交互；返回本轮锁键能力和显示恢复状态。
 pub(in crate::viewer_node) fn spawn_ctrl_read(
     tasks: &mut tokio::task::JoinSet<()>,
     rt: &tokio::runtime::Handle,
-    sh: Arc<Shared>,
-    frames: Arc<FrameQueue>,
+    sh: ControlReader,
     mut recv: RecvStream,
     clip: Option<Arc<crate::clipsync::PendingClip>>,
     info_tx: mpsc::UnboundedSender<(u32, u32, String)>,
     pause_route: Option<(Endpoint, Connection)>,
-    input: bool,
 ) -> (watch::Receiver<u8>, Arc<Mutex<DpiRestore>>) {
+    let input = !sh.controls.ctrl.view_only;
     let device = input.then(crate::quality::current_device_id).flatten();
     let dpi = Arc::new(Mutex::new(DpiRestore {
-        desktop_resolution: sh.context.desktop_resolution,
+        desktop_resolution: sh.desktop_resolution,
         resolution_supported: None,
         resolution_connected: false,
         #[cfg(win_mac_desktop)]
@@ -209,11 +222,11 @@ pub(in crate::viewer_node) fn spawn_ctrl_read(
     let reader = sh.presentation.paused.begin_reader();
     let notify_pause = pause_route.map(|(ep, conn)| {
         let (tx, rx) = tokio::sync::watch::channel((false, 0));
-        tasks.spawn_on(crate::session_log::task(watch_public_pause(ep, conn, rx, sh.context.node_request.clone(), sh.context.trace.clone())), rt);
+        tasks.spawn_on(crate::session_log::task(watch_public_pause(ep, conn, rx, sh.node_request.clone(), sh.trace.clone())), rt);
         tx
     });
     tasks.spawn_on(crate::session_log::task(async move {
-        sh.context.trace.record(|| tracing::debug!(target: "task", "Control reader started"));
+        sh.trace.record(|| tracing::debug!(target: "task", "Control reader started"));
         let mut missing_pin = None;
         while let Ok(m) = read_msg(&mut recv).await {
             sh.connection.note_activity();
@@ -243,7 +256,7 @@ pub(in crate::viewer_node) fn spawn_ctrl_read(
                         s.max_kbps as f64 / 1000.0,
                         if s.yuv444 { "4:4:4" } else if s.can444 { "4:2:0 (4:4:4 on offer)" } else { "4:2:0" }
                     );
-                    sh.context.trace.record(|| tracing::debug!(target: "stream", source = "host", width, height, fps_limit = s.fps,
+                    sh.trace.record(|| tracing::debug!(target: "stream", source = "host", width, height, fps_limit = s.fps,
                         max_kbps = s.max_kbps, yuv444 = s.yuv444, can444 = s.can444, encoder = encoder.as_str(), "Host stream parameters updated"));
                     crate::quality::set_streaming((width as u32, height as u32), s);
                     let _ = info_tx.send((width as u32, height as u32, encoder));
@@ -254,7 +267,7 @@ pub(in crate::viewer_node) fn spawn_ctrl_read(
                 }
                 // 主机等待本地用户批准，延长握手等待时间，同时抑制重复状态通知。
                 Msg::Waiting => {
-                    sh.context.trace.record(|| tracing::info!(target: "session", "Waiting for host approval"));
+                    sh.trace.record(|| tracing::info!(target: "session", "Waiting for host approval"));
                     if sh.presentation.waiting.swap(true, Ordering::SeqCst) { continue; }
                     sh.metrics.startup.saw_waiting.store(true, Ordering::Relaxed);
                     log!("the host asks its user");
@@ -262,7 +275,7 @@ pub(in crate::viewer_node) fn spawn_ctrl_read(
                 }
                 // 为每次进入暂停分配轮次，引导公网探测任务停止旧一轮、开始新一轮。
                 Msg::Paused { on } => {
-                    sh.context.trace.record(|| tracing::info!(target: "session", paused = on, "Host pause state changed"));
+                    sh.trace.record(|| tracing::info!(target: "session", paused = on, "Host pause state changed"));
                     if on {
                         sh.metrics.startup.saw_paused.store(true, Ordering::Relaxed);
                     }
@@ -304,7 +317,7 @@ pub(in crate::viewer_node) fn spawn_ctrl_read(
                     // 旧版主机可能在切换中发来过渡列表，应在更新菜单、保存偏好或关闭分屏前过滤。
                     // Mac 的隐私遮罩覆盖物理屏幕，因此仍然应接受真实显示器列表。
                     if !crate::monitors::roster_allowed(window::privacy_physical(), &list) { continue; }
-                    sh.context.trace.record(|| tracing::debug!(target: "display", count = list.len(), current, "Host displays updated"));
+                    sh.trace.record(|| tracing::debug!(target: "display", count = list.len(), current, "Host displays updated"));
                     let names: Vec<String> = list
                         .iter()
                         .map(|m| format!("{} {}x{} at ({}, {})", m.name, m.width, m.height, m.x, m.y))
@@ -317,7 +330,7 @@ pub(in crate::viewer_node) fn spawn_ctrl_read(
                             // 只有主机能区分拓扑暂变和屏幕删除；先暂停画面，不能凭一次缺失直接关窗。
                             if missing_pin.is_none() && local().picture_epoch.load(Ordering::Acquire) & 1 == 0 {
                                 popout_picture_wait(true);
-                                frames.wake();
+                                sh.frames.wake();
                                 missing_pin = Some(local().picture_epoch.load(Ordering::Acquire));
                             }
                             log!("display {pin} is unavailable; waiting for the host to rebind or close");
@@ -332,7 +345,7 @@ pub(in crate::viewer_node) fn spawn_ctrl_read(
                                 #[cfg(windows)]
                                 window::invalidate_absolute_position();
                                 popout_picture_wait(false);
-                                frames.wake();
+                                sh.frames.wake();
                             }
                             reader_dpi.lock().unwrap().observe(&list, &sh.controls.ctrl);
                             window::set_monitors(current as usize, &list);
@@ -379,7 +392,7 @@ pub(in crate::viewer_node) fn spawn_ctrl_read(
                 }
                 // 这里收到的是远端处理结果，和本地成功写入分辨率请求是两件事。
                 Msg::DesktopResolutionResult { width, height, error } => {
-                    sh.context.trace.record(|| if error.is_empty() { tracing::info!(target: "display", width, height, "Desktop resolution applied") } else { tracing::warn!(target: "display", width, height, "Desktop resolution change failed") });
+                    sh.trace.record(|| if error.is_empty() { tracing::info!(target: "display", width, height, "Desktop resolution applied") } else { tracing::warn!(target: "display", width, height, "Desktop resolution change failed") });
                     if error.is_empty() {
                         log!("desktop resolution applied: {width}x{height}");
                     } else {

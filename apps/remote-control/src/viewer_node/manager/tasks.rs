@@ -1,7 +1,8 @@
-use super::{SessionHandle, Shared};
-use crate::viewer_node::control::script_loop;
-use crate::viewer_node::metrics::{StatsOptions, stats_loop};
-use crate::viewer_node::network::{ConnectionHandle, ConnectionManager};
+use super::{ConnectionHandle, ConnectionManager};
+use crate::viewer_node::session::SessionHandle;
+use crate::viewer_node::{CtrlTx, common::SessionLifecycle, network::ConnectionStatus};
+use crate::viewer_node::control::{ScriptState, script_loop};
+use crate::viewer_node::metrics::{StatsOptions, StatsState, stats_loop};
 use crate::viewer_node::{Arc, Duration, Endpoint, Msg, Ordering, PathBuf, Result, WindowState, log, now_us, watch, window as platform_window};
 use tokio::task::JoinSet;
 
@@ -33,13 +34,24 @@ impl SessionStart {
     pub(super) fn start(self, rt: &tokio::runtime::Runtime, handle: &SessionHandle, state: &Arc<WindowState>) -> SessionTasks {
         let rt = rt.handle();
         let mut window = JoinSet::new();
-        window.spawn_on(crate::session_log::task(heartbeat(handle.shared.clone())), rt);
-        window.spawn_on(crate::session_log::task(report_stats(handle.clone(), state.clone(), self.encoder, self.stats)), rt);
+        let sh = &handle.shared;
+        let ping = heartbeat(sh.controls.ctrl.clone(), sh.connection.clone(), sh.lifecycle.clone());
+        window.spawn_on(crate::session_log::task(ping), rt);
+        // 后台观察者不持有 SessionHandle，退出时不会额外延长写通道和音频发送端的寿命。
+        let stats = StatsState {
+            metrics: sh.metrics.clone(), connection: sh.connection.clone(), lifecycle: sh.lifecycle.clone(),
+            presentation: sh.presentation.clone(), trace: sh.context.trace.clone(),
+            node_request: sh.context.node_request.clone(), counters: handle.counters.clone(),
+        };
+        window.spawn_on(crate::session_log::task(report_stats(stats, state.clone(), self.encoder, self.stats)), rt);
         let connection = self.manager.start(rt);
         window.spawn_on(crate::session_log::task(watch_parent(self.stop)), rt);
         if let Some(path) = self.script {
-            let (shared, frames) = (handle.shared.clone(), handle.frames.clone());
-            window.spawn_on(crate::session_log::task(async move { script_loop(&shared, &frames, &path).await }), rt);
+            let script = ScriptState {
+                ctrl: sh.controls.ctrl.clone(), lifecycle: sh.lifecycle.clone(), presentation: sh.presentation.clone(),
+                metrics: sh.metrics.clone(), frames: handle.frames.clone(),
+            };
+            window.spawn_on(crate::session_log::task(script_loop(script, path)), rt);
         }
         SessionTasks { connection, window }
     }
@@ -62,19 +74,19 @@ async fn watch_parent(mut stop: watch::Receiver<bool>) {
 }
 
 // 定时发送携带本地时间的 Ping，线路恢复期间暂停发送，窗口停止时退出。
-async fn heartbeat(sh: Arc<Shared>) {
+async fn heartbeat(ctrl: CtrlTx, connection: Arc<ConnectionStatus>, lifecycle: Arc<SessionLifecycle>) {
     let mut tick = tokio::time::interval(Duration::from_millis(200));
-    while !sh.lifecycle.is_stopping() {
+    while !lifecycle.is_stopping() {
         tick.tick().await;
-        if !sh.connection.reconnecting.load(Ordering::Relaxed) {
-            let _ = sh.controls.ctrl.send(Msg::Ping { t_us: now_us() });
+        if !connection.reconnecting.load(Ordering::Relaxed) {
+            let _ = ctrl.send(Msg::Ping { t_us: now_us() });
         }
     }
 }
 
 // 将编码器和输出配置交给统计循环；统计失败只记诊断，不关闭正常的控制连接。
-async fn report_stats(handle: SessionHandle, state: Arc<WindowState>, encoder: String, options: StatsOptions) {
-    if let Err(e) = stats_loop(handle.shared, state, handle.counters, encoder, options).await {
+async fn report_stats(stats: StatsState, state: Arc<WindowState>, encoder: String, options: StatsOptions) {
+    if let Err(e) = stats_loop(stats, state, encoder, options).await {
         log!("stats: {e:#}");
     }
 }

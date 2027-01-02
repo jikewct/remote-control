@@ -1,8 +1,9 @@
 //! 首次桌面握手可跨越主机服务交接，成功后将资源移交给 ViewerSession。
 
 use super::*;
-use super::network::{ActiveConnection, PictureInfo, PrivateCaptureFailure, is_handoff_close, private_capture_failure, refusal};
-use super::session::{InitialPicture, SessionResources, ViewerSession};
+use super::network::{PrivateCaptureFailure, is_handoff_close, private_capture_failure, refusal};
+use super::manager::ViewerSession;
+use super::session::{ActiveConnection, PictureInfo, InitialPicture, SessionResources};
 use rc_viewer::{control::terminal_close_code, session::REJOIN_FOR};
 
 /// 握手阶段独占候选线路。服务交接可以替换连接，不重新创建输入队列和播放器。
@@ -116,7 +117,7 @@ impl<'a> HandshakingSession<'a> {
 
     // 消费握手资源，用 active 接管当前传输、用 picture 接入窗口。失败时就地清理，成功时返回尚未启动后台任务的会话。
     fn after_handshake(self, active: ActiveConnection, picture: PictureInfo) -> Result<ViewerSession> {
-        self.resources.attach_window(self.endpoint, self.route, self.presentation, active, picture)
+        ViewerSession::attach_window(self.resources, self.endpoint, self.route, self.presentation, active, picture)
     }
 }
 

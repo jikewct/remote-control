@@ -1,12 +1,22 @@
 //! 每个窗口启动一个连接管理任务。事件循环串行处理关窗、切线和重连。
 
-use super::*;
+use crate::viewer_node::{
+    Arc, CAN_HEVC, CAN_HEVC444, CLOSED_NOTICE, Connection, ConnectionError, CtrlTx, Duration, Endpoint, Instant, Msg,
+    Ordering, RecvStream, Result, SendStream, Shared, WindowState, anyhow, clear_private_popout, close_text, closed_status,
+    desktop_hello, format_rtt_wire, hello_vdisplay, local, log, net, path_kind_code, popout_picture_wait, send_hello, status, tr, window,
+};
+use crate::viewer_node::network::{
+    RELAY_TRY, ReconnectRefusal, Rejoin, Route,
+    check_terminal_refusal, is_blocking_hint, privacy_rebind, park_refused_scope, private_capture_failure, reconnect_refusal_action, rejoin_for,
+    silent_text, viewer_close, why_closed,
+};
+use rc_viewer::{control::terminal_close_code, session::{REJOIN_FOR, Rejoin as CoreRejoin, RejoinAttempts}};
 use crate::viewer_node::control::{BindError, BindingCommit};
-use crate::viewer_node::session::{PlaybackSignal, SessionHandle};
+use crate::viewer_node::session::{ActiveConnection, PendingConnection, PlaybackSignal, SessionEvents, SessionHandle};
 
 // 后台任务独占线路和事件接收端。窗口线程只通过 Shared 查询当前连接，不直接替换线路。
 // 每个窗口只有一个连接管理器。串行处理线路变更，避免切线、断线恢复同时替换当前连接。
-pub(in crate::viewer_node) struct ConnectionManager {
+pub(super) struct ConnectionManager {
     // 只有管理器能改变连接状态和编码切换序号。
     connection: ConnectionState,
     codec_epoch: u32,
@@ -19,30 +29,22 @@ pub(in crate::viewer_node) struct ConnectionManager {
 }
 
 // 窗口就绪后一次性交给管理器。切线时窗口继续存在，剪贴板和音频复用原服务。
-pub(in crate::viewer_node) struct WindowBindings {
+pub(super) struct WindowBindings {
     // 关窗后停止重试，不再向窗口发布新连接。
-    pub(in crate::viewer_node) state: Arc<WindowState>,
+    pub(super) state: Arc<WindowState>,
     // 已处理的父窗口授权版本，旧授权不得重复使用。
-    pub(in crate::viewer_node) bound_scope: u64,
+    pub(super) bound_scope: u64,
     // 仅受父窗口管理的分屏允许按授权重新加入。
-    pub(in crate::viewer_node) paired_child: bool,
+    pub(super) paired_child: bool,
     // 每条线路激活时重新绑定，分屏和只读窗口通常没有此服务。
-    pub(in crate::viewer_node) clipboard: Option<crate::clipsync::ViewerClipboard>,
+    pub(super) clipboard: Option<crate::clipsync::ViewerClipboard>,
     // 重连时通知播放器清除旧音频，不为每次重连创建播放器。
-    pub(in crate::viewer_node) audio_reset: Option<Arc<PlaybackSignal>>,
-}
-
-// 首次握手读取能力快照，之后由连接管理器独占两个接收端，避免其他任务消费切线请求。
-pub(in crate::viewer_node) struct SessionEvents {
-    // 当前可声明的解码能力；渲染降级时通知管理器。
-    pub(in crate::viewer_node) hello_caps: watch::Receiver<u8>,
-    // 用户线路选择，布尔值表示是否强制中转。
-    pub(in crate::viewer_node) line_rx: mpsc::UnboundedReceiver<bool>,
+    pub(super) audio_reset: Option<Arc<PlaybackSignal>>,
 }
 
 /// 窗口只发停止请求。线路归管理任务独占，停止完成后交回最后一个端点。
 // 该句柄不提供直接换流能力，停止时只能消费一次。
-pub(in crate::viewer_node) struct ConnectionHandle {
+pub(super) struct ConnectionHandle {
     // 一次性停止请求，管理器在事件等待和重拨阶段均监听。
     shutdown: tokio::sync::oneshot::Sender<()>,
     // 等待后台任务结束并取回它最后使用的端点。
@@ -51,10 +53,20 @@ pub(in crate::viewer_node) struct ConnectionHandle {
 
 impl ConnectionHandle {
     // 消费唯一控制句柄，先请求停止，再等待端点交还；任务异常通过 Result 传回会话。
-    pub(in crate::viewer_node) async fn stop(self) -> Result<Endpoint> {
+    pub(super) async fn stop(self) -> Result<Endpoint> {
         let _ = self.shutdown.send(());
         Ok(self.task.await?)
     }
+}
+
+// 连接级状态与窗口级生命周期分开，短暂失去传输时窗口仍可存在。
+enum ConnectionState {
+    // 已激活的传输与本轮接收任务。
+    Connected(ActiveConnection),
+    // 旧连接已被取走，候选尚未通过握手检查。
+    Reconnecting,
+    // 结束管理循环，端点将交回会话层。
+    Closing,
 }
 
 // 事件等待只识别原因，具体的释放、恢复及通知由对应处理函数执行。
@@ -116,7 +128,7 @@ impl Drop for ReconnectCandidate<'_> {
 
 impl ConnectionManager {
     // 首次握手和窗口接入均成功后才创建管理器。初始连接已激活，后续替换只能由事件循环完成。
-    pub(in crate::viewer_node) fn new(
+    pub(super) fn new(
         active: ActiveConnection,
         route: Route,
         events: SessionEvents,
@@ -127,7 +139,7 @@ impl ConnectionManager {
     }
 
     // 把管理器整体移入 rt，只向窗口侧返回停止和等待所需的句柄。
-    pub(in crate::viewer_node) fn start(self, rt: &tokio::runtime::Handle) -> ConnectionHandle {
+    pub(super) fn start(self, rt: &tokio::runtime::Handle) -> ConnectionHandle {
         let (shutdown, stop) = tokio::sync::oneshot::channel();
         let task = rt.spawn(crate::session_log::task(self.run(stop)));
         ConnectionHandle { shutdown, task }

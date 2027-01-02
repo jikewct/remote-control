@@ -1,16 +1,18 @@
-use super::{CLOSED_NOTICE, SessionHandle, Shared};
-use crate::viewer_node::network::PictureInfo;
+use super::{PictureInfo, SessionHandle};
+use crate::viewer_node::video::RenderState;
+#[cfg(not(windows))]
+use crate::viewer_node::video::render_error;
 #[cfg(not(windows))]
 use crate::viewer_node::render;
 use crate::viewer_node::startup::ViewerPresentation;
-use crate::viewer_node::{Arc, Result, WindowState, closed_status, log, status, tr, window as platform_window};
+use crate::viewer_node::{Arc, Result, WindowState, log, status, window as platform_window};
 
 // 窗口循环及渲染线程共同构成的展示端。网络重连不重复创建它们。
-pub(super) struct SessionWindow {
+pub(in crate::viewer_node) struct SessionWindow {
     // 焦点、关闭标志等平台窗口状态。
-    pub(super) state: Arc<WindowState>,
+    pub(in crate::viewer_node) state: Arc<WindowState>,
     // 等待渲染退出前必须先关闭帧队列。
-    pub(super) render: std::thread::JoinHandle<()>,
+    pub(in crate::viewer_node) render: std::thread::JoinHandle<()>,
     #[cfg(windows)]
     // Windows 独立 UI 线程的操作句柄，调用方通过它等待关窗。
     viewer: platform_window::ViewerWindowHandle,
@@ -18,7 +20,7 @@ pub(super) struct SessionWindow {
 
 impl SessionWindow {
     // Windows 等待窗口线程通知，其他平台在调用线程驱动事件循环，直至窗口关闭。
-    pub(super) fn wait_until_closed(&self) {
+    pub(in crate::viewer_node) fn wait_until_closed(&self) {
         // Windows 的 UI 线程已在拨号时启动，其他平台在当前主线程运行消息循环。
         #[cfg(windows)]
         self.viewer.wait_closed();
@@ -28,7 +30,7 @@ impl SessionWindow {
 
     // 按平台接入画面。这里仅依赖已准备的显示资源，不再判断窗口由哪个入口启动。
     // 从 session 借用队列和控制入口，按 picture 更新尺寸并消费 presentation；返回带渲染线程的窗口。
-    pub(super) fn attach(
+    pub(in crate::viewer_node) fn attach(
         session: &SessionHandle,
         picture: &PictureInfo,
         presentation: ViewerPresentation,
@@ -84,11 +86,16 @@ impl SessionWindow {
         }
 
         // Windows 让已经完成探测的线程接管帧队列，避免再次选择 GPU 或跨线程传递 D3D 上下文。
+        // 渲染线程只持有画面、控制反馈和计时所需的状态，不持有会话和连接管理句柄。
+        let render_state = RenderState {
+            controls: sh.controls.clone(), metrics: sh.metrics.clone(), connection: sh.connection.clone(),
+            presentation: sh.presentation.clone(), lifecycle: sh.lifecycle.clone(), trace: sh.context.trace.clone(),
+        };
         #[cfg(windows)]
-        let render = renderer.attach(sh.clone(), frames.clone())?;
+        let render = renderer.attach(render_state, frames.clone())?;
         #[cfg(not(windows))]
         let render = {
-            let (sh, frames) = (sh.clone(), frames.clone());
+            let (sh, frames) = (render_state, frames.clone());
             std::thread::Builder::new().name("render".into()).spawn(crate::session_log::worker(move || {
                 if let Err(e) = render::render_loop(&sh, frames, hwnd) {
                     render_error(&sh, e);
@@ -102,15 +109,4 @@ impl SessionWindow {
             viewer,
         })
     }
-}
-
-// 把渲染错误转成关闭状态，先标记后台停止再延时关窗，避免误判为用户主动退出。
-pub(in crate::viewer_node) fn render_error(sh: &Shared, e: anyhow::Error) {
-    let why = format!("{}: {e:#}", tr("本机无法显示远程画面", "This PC cannot display the remote picture"));
-    log!("render: {e:#}");
-    sh.lifecycle.request_stop();
-    closed_status(why.clone());
-    crate::toolbar::closed(&why);
-    std::thread::sleep(CLOSED_NOTICE);
-    platform_window::close();
 }

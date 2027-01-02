@@ -2,11 +2,21 @@ use crate::viewer_node::{
     CtrlTx, Duration, Instant, Msg, Ordering, Result, SendStream, StampedMsg, ViewerTrace, local, mpsc, watch, window,
 };
 
-use crate::viewer_node::startup::ViewerInput;
 #[cfg(target_os = "macos")]
-use crate::viewer_node::{Arc, session::PlaybackSignal};
+use crate::{audio::wasapi::PlaybackSignal, viewer_node::Arc};
 use rc_viewer::control::{MousePacer, encode_stamped_batch};
 use tokio::sync::oneshot;
+
+// 窗口和控制写任务必须使用同一队列和时钟。即使握手前已经有输入，
+// 建连后仍能按原时间戳判断消息是否过期，重连时也无需换队列。
+pub(in crate::viewer_node) struct ViewerInput {
+    // 窗口和脚本可复制的输入发送端。
+    pub control: CtrlTx,
+    // 唯一的队列消费端，之后移交给控制写任务。
+    pub receiver: mpsc::UnboundedReceiver<StampedMsg>,
+    // 判断输入是否过期时使用的共同起点。
+    pub epoch: Instant,
+}
 
 // 每次绑定同时移交控制写流、锁定键能力和本轮专用消息，防止不同连接的资源交叉使用。
 pub(in crate::viewer_node) type WriterBinding = (SendStream, watch::Receiver<u8>, mpsc::UnboundedReceiver<Msg>);

@@ -40,7 +40,7 @@ impl Viewer {
     /// 日志覆盖首次 Host 请求和退出清理。每个进程只拥有一个窗口运行时。
     // 消费 Viewer 和桌面回调；主动取消返回成功，其他错误既通知 SDK 也返回给调用方。
     pub fn run_with_log(self, desktop: ViewerDesktop) -> Result<()> {
-        let log = trace::ViewerLog::start(&self.options);
+        let log = common::ViewerLog::start(&self.options);
         let result = self.run(log.trace.clone(), desktop);
         // 先按原始结果结束日志，再把主动关闭转换成调用方理解的正常退出。
         log.finish(&result);
@@ -49,7 +49,7 @@ impl Viewer {
             return Ok(());
         }
         if let Err(error) = &result {
-            event::failed_status(&format!("{error:#}"));
+            common::failed_status(&format!("{error:#}"));
         }
         result
     }
@@ -75,9 +75,21 @@ impl Viewer {
         let plan = self.request_dial_plan().inspect_err(|e| trace.failure("dial_plan", e))?;
         let primary = self.initialize_viewer().inspect_err(|e| trace.failure("settings", e))?;
         let context = startup::StartupContext { options: &self.options, desktop, trace, started_at: Instant::now() };
+        self.read_private_display_grant().inspect_err(|e| context.trace.failure("credentials", e))?;
         let link = network::Link::initialize_session_identity(&self.options, plan, primary, self.node_request.clone())
             .inspect_err(|e| context.trace.failure("credentials", e))?;
         Ok(startup::PreparedViewer { context, link })
+    }
+
+    // 私有分屏授权随窗口保存，网络模块只负责设备身份和线路。
+    fn read_private_display_grant(&self) -> Result<()> {
+        // 父管道的第一行是私有屏幕授权。普通托管窗口不能占用 stdin。
+        if self.options.private_display {
+            let grant = std::io::stdin().lines().next().transpose()?.ok_or_else(|| anyhow!("missing private display grant"))?;
+            ensure!(grant.parse::<EndpointId>().is_ok(), "invalid private display grant");
+            *local().child_grant.lock().unwrap() = Some(grant);
+        }
+        Ok(())
     }
 
     // 按身份文件加载只读偏好并初始化平台环境。返回首选中转组，未启用首选时返回空列表。

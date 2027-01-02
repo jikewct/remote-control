@@ -1,6 +1,5 @@
 //! macOS viewer: decodes the host's frames with VideoToolbox and hands the
-//! pictures to the session window (`macviewer`). A child of `view`, so it
-//! shares the session state (`Shared`) with the Windows render loop.
+//! pictures to the session window (`macviewer`). Each viewer supplies its own render state.
 
 use std::{
     path::Path,
@@ -11,7 +10,11 @@ use std::{
 use anyhow::{Result, bail};
 use objc2::rc::autoreleasepool;
 
-use super::{Shared, maybe_request_key};
+#[cfg(feature = "viewer-node")]
+use super::video::RenderState;
+#[cfg(not(feature = "viewer-node"))]
+use super::Shared as RenderState;
+use super::maybe_request_key;
 use crate::{
     log,
     macdecode::Picture,
@@ -118,7 +121,7 @@ const MINIMIZE_THROTTLE_FPS: u8 = 5;
 const MAX_HW_DECODE_FAILS: u32 = 5;
 
 /// Decodes every frame and shows each picture asynchronously, until the session ends.
-pub fn render_loop(sh: &Shared, frames: Arc<FrameQueue>, win: Handle) -> Result<()> {
+pub fn render_loop(sh: &RenderState, frames: Arc<FrameQueue>, win: Handle) -> Result<()> {
     // 平台渲染器同时服务两种构建，进入循环前一次性借用所需状态。
     #[cfg(feature = "viewer-node")]
     let (metrics, lifecycle, connection, controls, presentation) = (&sh.metrics, &sh.lifecycle, &sh.connection, &sh.controls, &sh.presentation);

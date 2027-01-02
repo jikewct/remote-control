@@ -1,15 +1,20 @@
 //! Viewer 连接生命周期日志。每次打开窗口建立一个独立的订阅器和写入队列。
 //! 仅在发送本模块的事件时切换订阅器，不接管进程全局日志，也不捕获底层协议报文。
 
-use super::*;
+use super::{ViewerClosed, ViewerOptions};
+use anyhow::Result;
+use iroh::EndpointId;
+#[cfg(windows)]
+use windows::Win32::Foundation::HWND;
 use chrono::{DateTime, Local};
 use std::panic::Location;
 use std::{
-    fmt::{self, Write as _},
+    fmt,
     fs::{self, File},
     io::{self, Write as _},
-    path::Path,
-    sync::atomic::AtomicUsize,
+    path::{Path, PathBuf},
+    sync::{Arc, atomic::{AtomicUsize, Ordering}},
+    time::{Duration, Instant},
 };
 use tracing::level_filters::LevelFilter;
 use tracing::{
@@ -195,7 +200,7 @@ impl ViewerTrace {
 
     // 只复制当前会话创建的文件路径。CLI 可以使用相对目录，粘贴到其他应用前先展开为绝对路径。
     // 将绝对路径交给平台注入的 write_text 回调；复制失败只记警告，不向窗口线程传播错误。
-    pub(super) fn copy_path_with(&self, write_text: impl FnOnce(String) -> anyhow::Result<()>) {
+    pub(in crate::viewer_node) fn copy_path_with(&self, write_text: impl FnOnce(String) -> anyhow::Result<()>) {
         let Some(path) = self.path() else { return };
         let result = std::path::absolute(path)
             .map_err(anyhow::Error::from)
@@ -219,7 +224,7 @@ impl ViewerTrace {
     }
 
     // 记录本次恢复的 elapsed 和 path 并增加成功计数，同一连接内的自动选路不走这里。
-    pub(super) fn reconnected(&self, elapsed: Duration, path: &str) {
+    pub(in crate::viewer_node) fn reconnected(&self, elapsed: Duration, path: &str) {
         if let Some(session) = &self.0 {
             // 仅在新连接已恢复后累加。失败尝试、首拨重试和同一连接的路径迁移都不计入。
             session.reconnects.fetch_add(1, Ordering::Relaxed);
@@ -247,9 +252,9 @@ impl ViewerTrace {
 
 /// 同步入口独占日志队列。结束汇总写入后再排空队列，错误返回也恢复诊断输出。
 // 每次运行只有一个日志所有者，后台线程持有的 ViewerTrace 不负责结束会话。
-pub(super) struct ViewerLog {
+pub(in crate::viewer_node) struct ViewerLog {
     // 传给各业务对象的可克隆记录入口。
-    pub(super) trace: ViewerTrace,
+    pub(in crate::viewer_node) trace: ViewerTrace,
     // 用于结束时计算会话总时长。
     started: Instant,
     // 进入 Viewer 前的标准错误输出策略，结束时原样恢复。
@@ -260,7 +265,7 @@ pub(super) struct ViewerLog {
 
 impl ViewerLog {
     // 读取 options 及环境配置，初始化本次日志；关闭日志或创建失败时仍返回可正常析构的对象。
-    pub(super) fn start(options: &ViewerOptions) -> Self {
+    pub(in crate::viewer_node) fn start(options: &ViewerOptions) -> Self {
         let started = Instant::now();
         let previous_stderr = crate::stats::LOG_STDERR.swap(true, Ordering::Relaxed);
         let level = log_level(options.viewer_log, std::env::var("RC_VIEWER_LOG").ok().as_deref());
@@ -283,7 +288,7 @@ impl ViewerLog {
     }
 
     // 消费日志所有者，根据入口 result 输出结束摘要，并区分主动取消与真正错误。
-    pub(super) fn finish(self, result: &Result<()>) {
+    pub(in crate::viewer_node) fn finish(self, result: &Result<()>) {
         let trace = &self.trace;
         let duration_ms = self.started.elapsed().as_millis();
         let reconnect_count = trace.0.as_ref().map_or(0, |s| s.reconnects.load(Ordering::Relaxed));

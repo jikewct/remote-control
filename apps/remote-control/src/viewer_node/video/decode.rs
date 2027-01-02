@@ -1,7 +1,7 @@
-use super::{maybe_request_key, normalize_hevc_caps, note_first_present, require_h264, send_rx_event, with_current_picture};
+use super::{RenderState, maybe_request_key, render_error, normalize_hevc_caps, note_first_present, require_h264, send_rx_event, with_current_picture};
 use crate::viewer_node::{
     Arc, CAN_HEVC, CAN_HEVC444, CLOSED_NOTICE, Codec, Decoder, Delivered, Duration, FrameQueue, Gpu, HWND, Instant, Msg,
-    Mutex, Ordering, Picture, Presenter, Result, Shared, anyhow, closed_status, is_minimized, local, log, mf, session,
+    Mutex, Ordering, Picture, Presenter, Result, anyhow, closed_status, is_minimized, local, log, mf,
     tr, watch, window,
 };
 use windows::Win32::{Foundation::LUID, Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1}};
@@ -222,7 +222,7 @@ impl DecodeState {
 // sh 提供能力及统计，last_key_req 限制关键帧请求，state 保存恢复决定。只返回最新解码图像，无可用画面时返回 None。
 fn decode_batch(
     batch: &mut Vec<Delivered>,
-    sh: &Shared,
+    sh: &RenderState,
     gpu: &Gpu,
     pres: &mut Option<Presenter>,
     dec: &mut Option<(Decoder, (u32, u32), Codec, bool)>,
@@ -403,7 +403,7 @@ pub(in crate::viewer_node) struct PreparedRenderer {
     // 工作线程向调用方发送能力探测结果，区别于最终渲染是否成功。
     probed: std::sync::mpsc::Receiver<Result<u8>>,
     // 交付已完成握手的共享状态和帧队列，提前释放则取消启动。
-    start: std::sync::mpsc::Sender<(Arc<Shared>, Arc<FrameQueue>)>,
+    start: std::sync::mpsc::Sender<(RenderState, Arc<FrameQueue>)>,
     // 渲染线程的等待句柄，接入后由会话负责回收。
     worker: std::thread::JoinHandle<()>,
 }
@@ -412,7 +412,7 @@ impl PreparedRenderer {
     // 给定窗口、可选能力上限及缓存，在独立原生线程准备图形资源；返回准备句柄，不等待首帧。
     pub fn start(window: window::ViewerWindowHandle, hint: Option<u8>, cache: Option<ViewerGpuCache>) -> Result<Self> {
         let (caps, probed) = std::sync::mpsc::channel();
-        let (start, wait) = std::sync::mpsc::channel::<(Arc<Shared>, Arc<FrameQueue>)>();
+        let (start, wait) = std::sync::mpsc::channel::<(RenderState, Arc<FrameQueue>)>();
         let worker = std::thread::Builder::new().name("viewer-render".into()).spawn(crate::session_log::worker(move || {
             let selected = mf::init_thread().map_err(anyhow::Error::from).and_then(|()| select_gpu(hint, cache.as_ref(), &[]));
             let ceiling = selected.as_ref().map_or(0, |s| s.caps);
@@ -425,7 +425,7 @@ impl PreparedRenderer {
             // 若拨号或握手失败，发送端会随准备资源一起释放，此线程直接结束。
             let Ok((sh, frames)) = wait.recv() else { return };
             let result = renderer.and_then(|(selected, presenter)| render_ready(&sh, frames, window.picture(), selected, presenter, excluded));
-            if let Err(e) = result { session::render_error(&sh, e); }
+            if let Err(e) = result { render_error(&sh, e); }
         }))?;
         Ok(Self { h264_only: hint.is_some_and(|c| normalize_hevc_caps(c) == 0), probed, start, worker })
     }
@@ -445,7 +445,7 @@ impl PreparedRenderer {
     }
 
     // 消费准备对象并发送 sh 和 frames；工作线程已退出则返回错误，否则移交线程句柄。
-    pub fn attach(self, sh: Arc<Shared>, frames: Arc<FrameQueue>) -> Result<std::thread::JoinHandle<()>> {
+    pub fn attach(self, sh: RenderState, frames: Arc<FrameQueue>) -> Result<std::thread::JoinHandle<()>> {
         self.start.send((sh, frames)).map_err(|_| anyhow!("render worker stopped"))?;
         Ok(self.worker)
     }
@@ -453,7 +453,7 @@ impl PreparedRenderer {
 
 // 渲染主循环。消费预选设备、呈现器和排除列表，从 frames 取帧并向 sh 发布统计。
 // 正常关窗或队列关闭时结束；无法恢复的图形错误交给外层统一提示并停止会话。
-fn render_ready(sh: &Shared, frames: Arc<FrameQueue>, hwnd: HWND, selected: SelectedGpu, presenter: Presenter, mut excluded: Vec<LUID>) -> Result<()> {
+fn render_ready(sh: &RenderState, frames: Arc<FrameQueue>, hwnd: HWND, selected: SelectedGpu, presenter: Presenter, mut excluded: Vec<LUID>) -> Result<()> {
     tighten_caps(&sh.controls.caps, selected.caps);
     let mut gpu = selected.gpu;
     let mut pres = Some(presenter);

@@ -1,8 +1,8 @@
-use super::{PresentationState, Shared};
+use super::{ActiveConnection, PendingConnection, PictureReceiver, PresentationState, Shared};
 use crate::viewer_node::control::{
-    BindError, BindingResult, WriterBinding, WriterCommand, WriterTx, spawn_ctrl_read, wait_for_binding,
+    BindError, BindingResult, ControlReader, WriterBinding, WriterCommand, WriterTx, spawn_ctrl_read, wait_for_binding,
 };
-use crate::viewer_node::network::{self, ActiveConnection, PendingConnection, PictureReceiver, Route, is_blocking_hint};
+use crate::viewer_node::network::{self, Route, is_blocking_hint};
 use crate::viewer_node::{
     Arc, Connection, Duration, FrameQueue, Instant, Msg, Mutex, Ordering, RecvStream, Result, RxCounters, SendStream, is_en,
     mpsc, tr, video_rx, watch, window as platform_window,
@@ -20,7 +20,7 @@ pub(in crate::viewer_node) struct SessionHandle {
     // 接收任务放入视频数据，渲染线程消费，退出时显式关闭。
     pub(in crate::viewer_node) frames: Arc<FrameQueue>,
     // 视频接收计数，统计任务按周期读取。
-    pub(super) counters: Arc<Mutex<RxCounters>>,
+    pub(in crate::viewer_node) counters: Arc<Mutex<RxCounters>>,
     // 向普通控制队列投递配置和剪贴板通知。
     pub(super) plain_tx: mpsc::UnboundedSender<Msg>,
     // 向长期运行的写任务提交本轮控制流。
@@ -63,8 +63,12 @@ impl SessionHandle {
                 Some(rx_ev_tx),
             )), rt);
         // 控制读任务报告画面参数和输入能力，线路策略允许时同时探测局域网直连。
-        let (lock_keys, dpi) =
-            spawn_ctrl_read(&mut tasks, rt, sh.clone(), self.frames.clone(), recv, clip.clone(), info_tx, route.public_pause_route(conn), !sh.context.view_only);
+        let reader = ControlReader {
+            controls: sh.controls.clone(), presentation: sh.presentation.clone(), connection: sh.connection.clone(),
+            metrics: sh.metrics.clone(), trace: sh.context.trace.clone(), node_request: sh.context.node_request.clone(),
+            desktop_resolution: sh.context.desktop_resolution, frames: self.frames.clone(),
+        };
+        let (lock_keys, dpi) = spawn_ctrl_read(&mut tasks, rt, reader, recv, clip.clone(), info_tx, route.public_pause_route(conn));
         if let Some((lan_ep, lan_conn)) = route.lan_upgrade_route(conn) {
             tasks.spawn_on(crate::session_log::task(network::watch_lan_upgrade(lan_ep, lan_conn, sh.context.node_request.clone(), sh.context.trace.clone())), rt);
         }

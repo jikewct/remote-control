@@ -51,17 +51,6 @@ pub(super) fn prepare_presentation(
     Ok((settings, input, display))
 }
 
-// 窗口和控制写任务必须使用同一队列和时钟。即使握手前已经有输入，
-// 建连后仍能按原时间戳判断消息是否过期，重连时也无需换队列。
-pub(in crate::viewer_node) struct ViewerInput {
-    // 窗口和脚本可复制的输入发送端。
-    pub control: CtrlTx,
-    // 唯一的队列消费端，之后移交给控制写任务。
-    pub receiver: mpsc::UnboundedReceiver<StampedMsg>,
-    // 判断输入是否过期时使用的共同起点。
-    pub epoch: Instant,
-}
-
 // Windows 的窗口和渲染线程在拨号时启动。其他平台先保存标题，
 // 等握手返回真实尺寸后，由运行事件循环的主线程创建原生窗口。
 pub(in crate::viewer_node) struct ViewerPresentation {
