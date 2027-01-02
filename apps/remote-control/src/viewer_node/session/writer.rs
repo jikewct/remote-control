@@ -1,6 +1,7 @@
 use super::*;
 
 // 转发任务和写任务只启动一次。窗口输入自带时间戳，配置消息由转发任务包装后进入同一队列。
+// 消费 input 的唯一接收端，在 rt 上启动配置转发和控制写入；返回发送端及任务组供会话接管。
 pub(super) fn start_session_controls(rt: &tokio::runtime::Runtime, input: ViewerInput, trace: ViewerTrace) -> Result<SessionControls> {
     // 同一个发送端也保存在窗口状态中，不能在这里重建队列或重置输入时钟。
     let ViewerInput { control: ctrl_tx, receiver: ctrl_rx, epoch: input_epoch } = input;
@@ -39,6 +40,8 @@ pub(super) fn start_session_controls(rt: &tokio::runtime::Runtime, input: Viewer
 }
 
 // 高频鼠标移动按约 125 Hz 合并。空闲后的第一次移动立即发出，点击、按键和滚轮前先发待处理的位置。
+// writer_rx 切换网络写流，ctrl_rx 接收窗口消息；input_epoch 用于计算积压时间，trace 记录配置写入结果。
+// 整个窗口只运行一个写循环，解绑后继续等待下一条流，避免两个任务同时消费输入。
 async fn run_control_writer(
     mut writer_rx: mpsc::UnboundedReceiver<Option<WriterBinding>>,
     mut ctrl_rx: mpsc::UnboundedReceiver<StampedMsg>,
@@ -60,6 +63,7 @@ async fn run_control_writer(
             biased;
             w = writer_rx.recv() => match w {
                 Some(Some((mut stream, mut lock_keys, mut conn_ctrl_rx))) => {
+                    // 新连接不继承旧连接的锁定键权限及鼠标节流状态。
                     set_lock_keys_supported(0);
                     pacer = MousePacer::default();
                     // 先写入断线期间保留的设置和新连接的待发消息，成功后再发布锁定键能力。
@@ -76,6 +80,7 @@ async fn run_control_writer(
                     active_lock_keys = Some(lock_keys);
                     continue;
                 }
+                // 暂时解绑时保留写任务，清空与旧线路绑定的能力和输入节流状态。
                 Some(None) => {
                     set_lock_keys_supported(0);
                     active_lock_keys = None;
@@ -120,6 +125,7 @@ async fn run_control_writer(
                     }
                 }
             }
+            // 只在写流可用时消费共享输入；断线期间的积压由下一轮绑定逻辑筛选。
             m = ctrl_rx.recv(), if current.is_some() => {
                 let Some(first) = m else { break };
                 // 只过滤共享输入。连接专属的关键帧请求不能被鼠标节流延迟。
@@ -144,6 +150,7 @@ async fn run_control_writer(
             }
         }
         // 只有连接专属消息和窗口输入会留下非空批次。写入失败时解除绑定，等待下一条写流。
+        // 节流后可能整批都无需立即发送，跳过空写入。
         if batch.is_empty() {
             continue;
         }
@@ -153,6 +160,7 @@ async fn run_control_writer(
         encode_stamped_batch(&mut wire, batch.drain(..));
         let sent = stream.write_all(&wire).await.is_ok();
         report_controls(&trace, controls, sent);
+        // 写入失败只解除当前绑定，继续等待管理器交付下一条控制流。
         if !sent {
             set_lock_keys_supported(0);
             active_lock_keys = None;
@@ -164,6 +172,7 @@ async fn run_control_writer(
 }
 
 // 只保留白名单中的设置。不能输出整个 Msg，输入、剪贴板和授权数据也经由此处。
+// 从待写批次筛出可记录的显示、音频和画质请求，不复制键鼠、剪贴板或解锁内容。
 fn logged_controls<'a>(trace: &ViewerTrace, batch: impl Iterator<Item = &'a StampedMsg>) -> Vec<Msg> {
     if !trace.enabled(tracing::Level::INFO) { return Vec::new(); }
     batch.filter_map(|item| match &item.msg {
@@ -172,6 +181,7 @@ fn logged_controls<'a>(trace: &ViewerTrace, batch: impl Iterator<Item = &'a Stam
     }).collect()
 }
 
+// 逐条记录配置写入结果；sent 表示写流操作成功与否，不能据此断言远端已应用。
 fn report_controls(trace: &ViewerTrace, controls: Vec<Msg>, sent: bool) {
     for msg in controls {
         trace.record(|| match msg {
@@ -187,6 +197,7 @@ fn report_controls(trace: &ViewerTrace, controls: Vec<Msg>, sent: bool) {
 }
 
 // 输入控制流优先于音频和剪贴板。重绑时丢弃旧鼠标、按键等瞬时消息，避免在新桌面重放。
+// 绑定时合并断线期间保留的设置与当前连接专属消息，复用 batch 和 wire；写入失败返回 false 并放弃本轮绑定。
 async fn write_pending_controls_on_bind(
     stream: &mut SendStream,
     ctrl_rx: &mut mpsc::UnboundedReceiver<StampedMsg>,
@@ -218,6 +229,7 @@ async fn write_pending_controls_on_bind(
 }
 
 // 只取当前已经到达的输入，避免等待下一条消息拖慢这一批。相对和绝对移动分别检查有效期。
+// 从首条消息开始排空当前可读输入，按 input_epoch 和 pacer 合并节流，把待编码的消息留在 batch。
 fn prepare_window_input_batch(
     first: StampedMsg,
     ctrl_rx: &mut mpsc::UnboundedReceiver<StampedMsg>,

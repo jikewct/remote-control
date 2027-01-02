@@ -1,21 +1,31 @@
 use super::*;
 
 // 区分可重试的传输错误、主机明确拒绝和本地退出，避免把这些情况都显示为超时。
+// 单轮尝试的失败分类。只有临时失败可以直接进入下一轮，明确拒绝必须先按协议解释。
 enum ReconnectFailure {
+    // 没有收到终止性原因，在预算内允许再次尝试。
     Retry,
+    // 保留完整关闭原因，供授权重试或拒绝提示使用。
     Refused(ConnectionError),
+    // 窗口或会话已停止，不再显示重连失败。
     Stop,
+    // 当前恢复路径无法继续，交给外层统一结束。
     Exhausted,
 }
 
 // 重连握手期间还没有交给 ActiveConnection。监督任务被关窗取消时，由此处关闭候选连接。
+// 借用候选连接的作用域守卫。关窗打断异步握手时，候选还未发布到共享快照。
 struct ReconnectCandidate<'a> {
+    // 尚待确认的 QUIC 连接。
     conn: &'a Connection,
+    // 读取本地停止意图以选择应用关闭码。
     shared: &'a Shared,
+    // 窗口已经关闭才需要在析构时补发关闭通知。
     window: &'a WindowState,
 }
 
 impl Drop for ReconnectCandidate<'_> {
+    // 仅为关窗时仍存活的候选补关连接，正常移交的连接不能在这里关闭。
     fn drop(&mut self) {
         if self.window.closed.load(Ordering::Acquire) && self.conn.close_reason().is_none() {
             let (code, reason) = viewer_close(self.shared.lifecycle.leaving_voluntarily(&self.window.closed));
@@ -26,6 +36,7 @@ impl Drop for ReconnectCandidate<'_> {
 
 impl ConnectionManager {
     // 主动退出不再重拨。只有受父窗口管理的分离窗口可以进入等待新授权的状态。
+    // 根据传输原因、静默标记及窗口角色返回恢复类型和提示；终止、已退出或无需重拨时返回 None。
     pub(super) async fn classify_disconnect(&self, reason: &ConnectionError) -> Option<(Rejoin, &'static str)> {
         let sh = &self.session.shared;
         let wstate = &self.state;
@@ -83,6 +94,7 @@ impl ConnectionManager {
     }
 
     // 旧的分离窗口列表和隐私切换状态属于上一条连接，重连时由新控制流重新发布。
+    // 将共享状态切换为重连中，发布 text 并清除过时窗口信息，让下一轮重新上报。
     pub(super) fn begin_reconnect(&self, text: &str) {
         let sh = &self.session.shared;
         local().popouts.store(false, Ordering::Release);
@@ -95,6 +107,7 @@ impl ConnectionManager {
     }
 
     // 用户请求的线路无法创建端点时，重新打开原线路。两次都失败才关闭窗口。
+    // want 指定新线路。返回 true 表示有可用端点，包括回退原线路成功，尚不表示桌面已恢复。
     pub(super) async fn switch_route_or_restore_previous(&mut self, want: bool) -> bool {
         let route = &mut self.route;
         let sh = &self.session.shared;
@@ -118,11 +131,13 @@ impl ConnectionManager {
         true
     }
 
+    // 窗口已关闭或后台发出停止请求时均应放弃下一次尝试。
     fn closing(&self) -> bool {
         self.session.shared.lifecycle.is_stopping() || self.state.closed.load(Ordering::Relaxed)
     }
 
     // 一次重连过程共用截止时间和授权重试计数。切线立即尝试，丢线与服务交接采用各自的退避策略。
+    // 根据 rejoin 分配重试预算和退避策略；成功返回已激活的连接，取消、拒绝或耗尽预算返回 None。
     pub(super) async fn reconnect(&mut self, rejoin: Option<Rejoin>) -> Option<ActiveConnection> {
         let rescope = rejoin == Some(Rejoin::Privacy);
         let started = Instant::now();
@@ -136,6 +151,7 @@ impl ConnectionManager {
             _ => None,
         };
         let mut first_attempt = true;
+        // 按授权版本累计布局繁忙次数。版本变化后旧次数不应阻碍新的显示布局。
         let mut attempt_number = 0u32;
         let mut layout_retries = (self.bound_scope, 0);
         loop {
@@ -159,6 +175,7 @@ impl ConnectionManager {
                     );
                     return None;
                 }
+                // 只接受针对当前固定屏幕、比已处理版本更新的授权；等待期间不建立候选连接。
                 let pin = window::pinned_display().unwrap_or_default();
                 let Some((revision, grant)) = crate::popout_link::next(self.bound_scope, &pin) else {
                     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -172,6 +189,7 @@ impl ConnectionManager {
             if !self.fallback_to_auto_if_needed(started).await {
                 break;
             }
+            // 普通断线服从退避计划，手动切线首轮立即发起，后续等待不能超出剩余预算。
             let wait = match &mut attempts {
                 Some(attempts) => match attempts.next_delay(now) {
                     Some(d) => d,
@@ -191,6 +209,7 @@ impl ConnectionManager {
             if !rescope && Instant::now() >= deadline {
                 break;
             }
+            // 睡眠期间授权可能被撤销，开始网络操作前再确认本轮仍有效。
             if rescope && !self.scope_current(attempt_scope) {
                 continue;
             }
@@ -236,6 +255,7 @@ impl ConnectionManager {
     }
 
     // 成功切线后同时更新退出清理所用的端点和工具栏记录的线路。
+    // 比较 started 至今的耗时；无需切换或切换成功都返回 true，只有重建端点失败才返回 false。
     async fn fallback_to_auto_if_needed(&mut self, started: Instant) -> bool {
         let route = &mut self.route;
         let sh = &self.session.shared;
@@ -255,6 +275,8 @@ impl ConnectionManager {
     }
 
     // 刷新可能更换端点。在耗时操作后重复检查窗口是否关闭，避免退出后仍发布新连接。
+    // rescope 指定是否重验授权，attempt_scope 对应本轮版本，automatic 区分自动恢复与切线，attempt 用于日志。
+    // 返回已完成读写绑定的连接，或让外层决定是否重试的分类错误。
     async fn try_reconnect(&mut self, rescope: bool, attempt_scope: u64, automatic: bool, attempt: u32) -> Result<ActiveConnection, ReconnectFailure> {
         let sh = &self.session.shared;
         let wstate = &self.state;
@@ -300,6 +322,7 @@ impl ConnectionManager {
             new_conn.close(0u32.into(), b"scope changed");
             return Err(ReconnectFailure::Retry);
         }
+        // 候选从此可能在异步等待中被取消，守卫覆盖 Hello 发送和等待画面两个阶段。
         let _candidate = ReconnectCandidate { conn: &new_conn, shared: sh, window: wstate };
         let (send, recv) = self.send_reconnect_hello(&new_conn).await?;
         let runtime = tokio::runtime::Handle::current();
@@ -335,6 +358,7 @@ impl ConnectionManager {
     }
 
     // 写入失败时先查询主机拒绝原因，避免把拒绝误判为临时断网。
+    // 为 new_conn 重新生成证明与显示请求，返回控制流两端；写入失败时优先识别对端明确拒绝。
     async fn send_reconnect_hello(&self, new_conn: &Connection) -> Result<(SendStream, RecvStream), ReconnectFailure> {
         // 重连期间用户可能修改画质。窗口尺寸暂时未知时使用启动时的屏幕参数。
         let context = &self.session.shared.context;
@@ -360,12 +384,14 @@ impl ConnectionManager {
         }
     }
 
+    // 查询固定显示器的最新许可，只有仍指向 revision 时才能提交本次握手。
     fn scope_current(&self, revision: u64) -> bool {
         let display = window::pinned_display().unwrap_or_default();
         crate::popout_link::next(self.bound_scope, &display).is_some_and(|(current, _)| current == revision)
     }
 
     // 等待画面参数时每隔至多 100 毫秒检查一次窗口状态。用户退出时直接撤销候选任务。
+    // 等待 pending 的画面参数，scope 存在时还要核对授权。true 表示可继续复核，false 表示放弃候选，Stop 表示退出。
     async fn wait_for_reconnect_picture(
         &self,
         pending: &mut PendingConnection,
@@ -413,6 +439,7 @@ impl ConnectionManager {
     }
 
     // 先清空旧音频，再绑定新控制流。更新时间和静默标记后才通知窗口恢复正常。
+    // 消费已经复核的 pending，重置媒体和心跳状态，返回长期监听的连接；automatic 只影响恢复提示。
     fn resume_session(&self, pending: PendingConnection, automatic: bool) -> ActiveConnection {
         let sh = &self.session.shared;
         let (k, addr, rtt) = net::selected_path(&pending.conn);
@@ -436,6 +463,7 @@ impl ConnectionManager {
     }
 
     // 分离屏幕失效时立即关闭；其他明确拒绝先展示主机给出的原因。
+    // 按拒绝原因和窗口角色选择立即关闭或提示后关闭，明确拒绝不会作为普通网络错误循环重试。
     async fn close_after_refusal(&self, reason: ConnectionError) {
         let sh = &self.session.shared;
         match reconnect_refusal_action(window::detached(), &reason, window::privacy_error().as_deref()) {
@@ -458,6 +486,7 @@ impl ConnectionManager {
 }
 
 // 主机给出终止原因时保留原始错误，交给授权判断和界面提示。否则关闭本轮连接，允许继续尝试。
+// 从候选连接提取协议终止原因；未取得明确拒绝时保留再次尝试的机会。
 async fn reconnect_failure_or_retry(conn: &Connection) -> ReconnectFailure {
     if let Some(reason) = check_terminal_refusal(conn).await {
         return ReconnectFailure::Refused(reason);

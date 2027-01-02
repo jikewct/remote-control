@@ -1,7 +1,9 @@
 use super::*;
 
+// 成功时交还双向控制流的写端、读端和 Hello 写完的时刻；失败返回本地化说明。
 pub(super) type HelloStreams = Result<(SendStream, RecvStream, Instant), String>;
 
+// 在 conn 上开流并发送 hello，primary 决定是否紧接着发送音频偏好；此处不等待主机批准。
 pub(super) async fn send_hello(conn: &Connection, hello: Msg, primary: bool) -> HelloStreams {
     // Hello 和后续输入共用这一条双向流。先取得读写两端，握手成功后分别交给读任务和写任务。
     let (mut send, recv) =
@@ -18,6 +20,7 @@ pub(super) async fn send_hello(conn: &Connection, hello: Msg, primary: bool) -> 
 }
 
 impl<'a> HandshakingSession<'a> {
+    // 消费握手阶段对象，交换 Hello 后创建可运行会话；失败时关闭实际使用的端点并停止启动服务。
     pub(in super::super) fn handshake(mut self) -> Result<ViewerSession> {
         // 从首次发送 Hello 计时，包含等待批准和可能发生的多次服务交接。
         let started = Instant::now();
@@ -32,6 +35,7 @@ impl<'a> HandshakingSession<'a> {
     }
 
     // 首次消费首拨阶段准备的 Hello，服务交接后再从当前配置生成新消息。
+    // 首轮取走预制消息，交接时根据最新连接、显示配置和能力重新构造，避免复用过期参数。
     fn prepare_hello(&mut self) -> Result<Msg> {
         let context = &self.handle.shared.context;
         let id = &context.device_id;
@@ -41,6 +45,7 @@ impl<'a> HandshakingSession<'a> {
             window::reset_vdisplay_memory();
             window::reset_session_monitor_dpi();
         }
+        // 取走后字段变为空，因此服务交接再次进入时一定会按当前状态重建 Hello。
         if let Some(hello) = self.first_hello.take() {
             return Ok(hello);
         }
@@ -56,6 +61,7 @@ impl<'a> HandshakingSession<'a> {
     }
 
     // 首次握手只在服务交接时重拨。窗口关闭由 while_open 传回，主机拒绝则优先展示其具体原因。
+    // 循环处理首次握手及可能的服务交接。返回配套的活动连接与画面描述，不把半完成候选交给窗口。
     fn exchange_hello(&mut self) -> Result<(ActiveConnection, PictureInfo)> {
         let mut handoff_deadline: Option<Instant> = None;
         loop {
@@ -64,6 +70,7 @@ impl<'a> HandshakingSession<'a> {
             let conn = &self.conn;
             let sh = &self.handle.shared;
             let mut privacy_error = None;
+            // 在打开控制流期间也响应父进程退出；连接建立不代表已获桌面访问权。
             let opened = rt.block_on(while_open(&self.stop, Some(conn), send_hello(conn, hello, sh.context.primary)))?;
             let open_error = match opened {
                 Ok((send, recv, sent)) => {
@@ -116,6 +123,7 @@ impl<'a> HandshakingSession<'a> {
                     message
                 }
             };
+            // 交接与普通拒绝必须分开处理；前者允许复用窗口和本次会话已启动的服务。
             if is_handoff_close(conn) {
                 sh.context.trace.record(|| tracing::warn!(target: "handshake", "Host handoff in progress, reconnecting"));
                 // 多次服务交接共用同一截止时间，不能每次重发 Hello 都重新计时。
@@ -139,10 +147,12 @@ impl<'a> HandshakingSession<'a> {
 }
 
 // 等待的是画面参数，首帧到达由看门狗单独跟踪。暂停或阻塞时允许先用占位尺寸显示窗口。
+// 并行观察展示状态、连接和 info_rx；返回真实流参数或占位参数，超时和读端关闭时返回说明。
 async fn wait_for_initial_picture(presentation: &PresentationState, conn: &Connection, info_rx: &mut PictureReceiver) -> Result<(u32, u32, String), String> {
     // 普通等待和主机用户确认共用起点。周期性唤醒以重新检查暂停、确认和关闭状态。
     let asked = Instant::now();
     loop {
+        // 暂停或阻塞期间先允许创建窗口，空编码器标记仍需等待真正的流信息。
         if presentation.paused.load(Ordering::SeqCst) || is_blocking_hint(presentation.hint.load(Ordering::SeqCst)) {
             break Ok((1280, 720, String::new()));
         }
@@ -160,6 +170,7 @@ async fn wait_for_initial_picture(presentation: &PresentationState, conn: &Conne
         tokio::select! {
             r = info_rx.recv() => {
                 match r {
+                    // 先等底层关闭原因传播，外层还有机会区分主机交接、拒绝和普通读流结束。
                     Some(i) => break Ok(i),
                     None => {
                         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -179,6 +190,7 @@ async fn wait_for_initial_picture(presentation: &PresentationState, conn: &Conne
 }
 
 // 主机切换后台服务时，先让出启动时间，再刷新线路。单次拨号失败仍可在截止时间内重试。
+// 在既有 deadline 之内刷新 route 并尝试交接，使用 sh 检查退出及记录诊断；返回接替旧连接的新连接。
 async fn redial_during_initial_handoff(route: &mut Route, sh: &Shared, deadline: Instant) -> Result<Connection> {
     let mut attempt = 0;
     log!("host is handing off during initial connect; retrying...");

@@ -1,10 +1,10 @@
 use super::*;
 use super::session::{privacy_rebind, rejoin_for};
 
-/// How long "Ctrl+Alt+Del did not go through" stays up.
+/// 安全注意序列请求失败的提示保留时长，不永久占用主机状态区域。
 const NO_SAS_SHOWN: Duration = Duration::from_secs(6);
 
-/// The badge and the lines under it for a hint from the host.
+/// 根据主机提示码返回工具栏标题与说明行；没有对应提示时返回 None。
 pub(super) fn hint_text(what: u8) -> Option<(&'static str, Vec<(String, String)>)> {
     use crate::proto::{
         HINT_ELEVATED, HINT_LOCKED, HINT_MAC_PERMISSION, HINT_NO_DISPLAY, HINT_NO_SAS, HINT_RDP, HINT_UAC,
@@ -123,17 +123,21 @@ pub(super) fn hint_text(what: u8) -> Option<(&'static str, Vec<(String, String)>
 
 const CSV_HEADER: &str = "t_s,fps,mbps,rate_mbps,path,path_rtt_ms,frame_rtt_p50_ms,frame_rtt_p95_ms,host_p50_ms,host_p95_ms,encode_p50_ms,decode_p50_ms,local_p50_ms,local_p95_ms,total_est_ms,input_p50_ms,input_p95_ms,skipped_pct,size_p50_pct,size_max_pct,key_requests,lost,decode_errors,recovered,failed,sim_dropped,fec_pct,max_gap_ms,resend_asked,resend_saved,session_epoch,window_ms,state,host_sample_seq,rx_shard_B,assembled_frames,ready_frames,picture_age_ms";
 
-/// One outstanding local write per viewer. A stalled helper cannot block stats,
-/// decoding, or shutdown. Retry failure at most three times per refresh period.
+/// 每个窗口最多保留一个未完成的本地上报，独立线程避免阻塞采样。失败按退避间隔重试，每个刷新周期最多尝试三次。
 #[derive(Default)]
 struct DirectReport {
+    // 上次检查时看到的直连地址，变化后重新计时。
     observed: Option<SocketAddr>,
+    // 下一次允许发起本机请求的时间。
     next: Option<Instant>,
+    // 连续尝试次数，用于控制失败后的重试间隔。
     attempts: u8,
+    // 尚未回收的请求线程，返回本轮地址和 Host 是否接受。
     pending: Option<std::thread::JoinHandle<(SocketAddr, bool)>>,
 }
 
 impl DirectReport {
+    // 从 conn 查询直连地址，必要时通过 request 异步上报；统计循环只回收已经结束的线程。
     fn observe(&mut self, conn: &Connection, request: &NodeRequest) {
         let now = Instant::now();
         let direct = net::direct_addr(conn);
@@ -142,6 +146,7 @@ impl DirectReport {
             self.next = None;
             self.attempts = 0;
         }
+        // 旧请求返回时路径可能已经切换，只有地址仍然一致的成功回复才能延长当前有效期。
         if self.pending.as_ref().is_some_and(|h| h.is_finished()) {
             let outcome = self.pending.take().unwrap().join().ok();
             if let Some((addr, accepted)) = outcome
@@ -174,12 +179,17 @@ impl DirectReport {
     }
 }
 
+// 统计展示的完整快照。先计算所有字段，再一次性交给平台工具栏。
 struct StatsPanel {
+    // 按线路及连接质量选择的视觉状态。
     tone: toolbar::Tone,
+    // 收起面板时可见的简短摘要。
     badge: String,
+    // 展开面板后的名称和值列表。
     rows: Vec<(String, String)>,
 }
 
+// 按 english 选择语言，使用冻结的首帧指标生成耗时说明，避免随当前 RTT 变化。
 fn format_first_frame(english: bool, metrics: Option<FirstFrameMetrics>) -> String {
     let tr = |zh, en| if english { en } else { zh };
     let Some(m) = metrics else {
@@ -204,6 +214,8 @@ fn format_first_frame(english: bool, metrics: Option<FirstFrameMetrics>) -> Stri
 }
 
 #[allow(clippy::too_many_arguments)]
+// 结合语言、暂停标志、流尺寸、帧率码率、跳帧比例、路径与分段延迟生成 StatsPanel。
+// 首帧及降级提示允许缺失，函数只负责展示格式，不读取网络或修改窗口。
 fn stats_panel(
     english: bool,
     paused: bool,
@@ -242,7 +254,7 @@ fn stats_panel(
         _ => (tone, path_ui.to_string()),
     };
 
-    // selected_path reports zero when absent; that is not a measured network delay.
+    // 没有选中路径时底层返回零，这不代表实际测得零延迟。
     let net_ms = if rtt.is_some() { net_ms } else { f64::NAN };
     let ms = |v: f64| if v.is_finite() { format!("{v:.0} ms") } else { "—".to_string() };
     let part = |v: f64| if v.is_finite() { format!("{v:.1}") } else { "—".to_string() };
@@ -269,12 +281,16 @@ fn stats_panel(
 }
 
 // 所有平台将统计写入 stderr，stdout 留给 Runtime 状态协议。
+// 统计任务从启动参数复制的独立配置，无需长期借用 ViewerOptions。
 pub(super) struct StatsOptions {
+    // 启用时按周期追加采样行，已有文件不重复写列名。
     csv: Option<PathBuf>,
+    // 自动关闭时限，未设置时由窗口生命周期控制退出。
     seconds: Option<u64>,
 }
 
 impl StatsOptions {
+    // 仅提取统计文件和运行时限，其他连接参数留在启动对象内。
     pub(super) fn new(args: &ViewerOptions) -> Self {
         Self {
             csv: args.csv.clone(),
@@ -283,6 +299,8 @@ impl StatsOptions {
     }
 }
 
+// 从 sh、wstate、counters 采集会话、窗口和接收信息，使用 encoder 标记数据来源。
+// 按 options 更新工具栏、写入可选 CSV 并处理自动退出，文件操作错误返回给统计任务。
 pub(super) async fn stats_loop(
     sh: Arc<Shared>,
     wstate: Arc<WindowState>,
@@ -292,6 +310,7 @@ pub(super) async fn stats_loop(
 ) -> Result<()> {
     use std::io::Write;
     let StatsOptions { csv, seconds } = options;
+    // 文件按追加模式打开，同一路径多次运行时保留原有采样记录。
     let mut file = match &csv {
         Some(p) => {
             let new = !p.exists();
@@ -315,6 +334,7 @@ pub(super) async fn stats_loop(
     let mut degrade_hint: Option<String> = None;
     let mut degrade_hint_checked: Option<Instant> = None;
     let mut tick = tokio::time::interval(Duration::from_secs(1));
+    // 定时器第一次 tick 会立即完成，先消费它，再采集第一个完整周期。
     tick.tick().await;
     for t in 1u64.. {
         tick.tick().await;
@@ -325,6 +345,7 @@ pub(super) async fn stats_loop(
         }
         let picture_age = sh.metrics.last_picture.lock().unwrap().map(|p| p.elapsed().as_secs_f64() * 1000.0);
         let age_str = picture_age.map_or_else(String::new, |a| format!("{a:.1}"));
+        // 每轮读取当前连接快照，避免重连之后继续向旧传输查询路径。
         let conn = sh.connection.current();
         let conn_id = conn.stable_id();
         if conn_id != last_conn_id {
@@ -336,6 +357,7 @@ pub(super) async fn stats_loop(
             Some(_) => return Ok(()),
             None => false,
         };
+        // 重连期间单独记录状态，不沿用旧帧率与延迟；自动关闭时限依然有效。
         if reconnecting {
             if let Some(f) = file.as_mut() {
                 writeln!(
@@ -349,6 +371,7 @@ pub(super) async fn stats_loop(
             }
             continue;
         }
+        // 整批取出样本再计算百分位，缩短持锁时间，渲染和接收线程可以立即写入下一周期。
         let r = std::mem::take(&mut *sh.metrics.render.lock().unwrap());
         let host_opt = sh.metrics.host.lock().unwrap().take();
         let host_seq_str = if host_opt.is_some() {
@@ -372,6 +395,7 @@ pub(super) async fn stats_loop(
             }
             last_path = path_addr;
         }
+        // 先把 RTT 归到稳定的显示区间，再判断是否需要发布新线路状态。
         let rtt_bucket = if path == net::PathKind::None || !path_rtt.is_finite() || path_rtt <= 0.0 {
             None
         } else if path_rtt < 1.0 {
@@ -387,7 +411,7 @@ pub(super) async fn stats_loop(
         direct_report.observe(&conn, &sh.context.node_request);
         let ms = |us: u32| us as f64 / 1000.0;
         let (host_ms, local_ms) = (percentile(&r.host_ms, 50.0), percentile(&r.local_ms, 50.0));
-        // One way for a whole frame: its round trip minus the ack's way back.
+        // 从整帧往返时间减去估算的确认回程，结果至少取路径 RTT 的一半；这是估计值。
         let frame_rtt = ms(host.frame_rtt_p50_us);
         let net_ms = (frame_rtt - path_rtt / 2.0).max(path_rtt / 2.0);
         let total = host_ms + net_ms + local_ms;
@@ -402,6 +426,7 @@ pub(super) async fn stats_loop(
         let stream = Some(*wstate.stream.lock().unwrap()).filter(|&(w, h)| w > 0 && h > 0);
         let paused = sh.presentation.paused.load(Ordering::Relaxed);
         let first_frame = *sh.metrics.startup.first_frame.lock().unwrap();
+        // 公共路径或高延迟中转可能需要额外提示，限制诊断查询频率以减少本机 IPC。
         let degraded = paused
             || path == net::PathKind::Public
             || (path == net::PathKind::Relay && path_rtt.is_finite() && path_rtt >= 150.0);
@@ -437,6 +462,7 @@ pub(super) async fn stats_loop(
                 fps = r.presented, bitrate_mbps = %format_args!("{mbps:.2}"), lost = k.lost, ready_frames = k.ready_frames,
                 decode_errors = r.errors, resolution = %stream.map_or_else(|| "unknown".into(), |(w, h)| format!("{w}x{h}")), paused, window_ms, "Session statistics"));
         }
+        // 只有正常展示阶段且有可用帧却没有呈现时才累计停滞，暂停及重连不计入。
         let monitoring = first_frame.is_some() && !paused && raw_hint == crate::proto::HINT_NONE
             && !sh.presentation.waiting.load(Ordering::Relaxed) && !sh.connection.reconnecting.load(Ordering::Relaxed)
             && wstate.focused.load(Ordering::Relaxed);
@@ -455,6 +481,7 @@ pub(super) async fn stats_loop(
         }
         let hint = hint_text(raw_hint);
         let no_sas = sh.presentation.no_sas.lock().unwrap().is_some_and(|t| t.elapsed() < NO_SAS_SHOWN);
+        // 临时的安全注意序列失败提示不能覆盖锁屏、权限或屏幕不可用等主要状态。
         let shown = if no_sas && matches!(raw_hint, crate::proto::HINT_NONE | crate::proto::HINT_ELEVATED) {
             hint_text(crate::proto::HINT_NO_SAS)
         } else {
@@ -484,6 +511,7 @@ pub(super) async fn stats_loop(
         if !crate::session_log::write(&stats_line) {
             eprintln!("{stats_line}");
         }
+        // 写入本周期快照。没有主机样本的列留空，避免把数据缺失误解为真实零值。
         if let Some(f) = file.as_mut() {
             let state = if paused {
                 "paused"
@@ -524,6 +552,7 @@ pub(super) async fn stats_loop(
         if t == 1 {
             log!("encoder on host: {encoder}");
         }
+        // 达到启动参数指定的秒数时请求原生窗口关闭，由会话主线统一回收任务。
         if seconds.is_some_and(|s| t >= s) {
             window::close();
             return Ok(());

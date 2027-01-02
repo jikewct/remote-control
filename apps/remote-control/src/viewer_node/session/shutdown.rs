@@ -1,10 +1,12 @@
 use super::*;
 
 impl ViewerSession<SessionTasks> {
+    // 消费正在运行的会话。先阻止连接替换，再回收窗口和服务，最后返回连接管理任务的退出结果。
     pub(super) fn after_session(self) -> Result<()> {
         let Self { endpoint, handle: session, window, mut services, tasks } = self;
         let rt = endpoint.runtime();
         let sh = &session.shared;
+        // 停止连接管理器后，最终端点不会再被切线替换。这里先保存结果，即使任务异常也继续清理。
         let last_endpoint = rt.block_on(tasks.stop());
         sh.context.trace.record(|| tracing::debug!(target: "shutdown", "Window tasks stopped"));
         // 先区分用户主动关闭和后台触发的退出，再设置 quit 阻止继续重连。关闭帧队列并通知
@@ -21,6 +23,7 @@ impl ViewerSession<SessionTasks> {
         // 关闭队列唤醒正在等待新帧的渲染线程，再等待它退出，避免双方相互等待。
         sh.context.trace.record(|| tracing::debug!(target: "shutdown", audio = services.player.is_some(), clipboard = services.clipboard.is_some(), "Closing frame queue"));
         session.frames.close();
+        // 释放停止守卫后，阻塞等待音频的线程才能被唤醒，随后才可以等待播放任务。
         drop(services.audio_stop);
         // 尽力通知主机释放按键，发送入队不保证对端已经处理。
         let _ = sh.controls.ctrl.send(Msg::ReleaseAll);
@@ -34,6 +37,7 @@ impl ViewerSession<SessionTasks> {
         local().hub.close();
         window::close_all_detached(Duration::from_millis(1500));
         sh.context.trace.record(|| tracing::debug!(target: "shutdown", "Detached window close wait finished"));
+        // 管理器已经停止发布连接，取出的快照与待关闭端点都属于该窗口最后的清理阶段。
         let final_conn = sh.connection.current();
 
         rt.block_on(async {
@@ -49,9 +53,11 @@ impl ViewerSession<SessionTasks> {
                 connect::close_endpoint(final_ep).await;
             }
         });
+        // 等待控制消息发送和网络关闭之后才回收写任务，避免提前取消 ReleaseAll。
         rt.block_on(services.control_tasks.shutdown());
         sh.context.trace.record(|| tracing::debug!(target: "shutdown", "Control tasks stopped"));
         sh.context.trace.record(|| tracing::info!(target: "shutdown", "Rendering and playback stopped, connection cleanup complete"));
+        // 所有本地资源收尾后再向上层返回管理任务的异常；成功路径只交回空值。
         last_endpoint.map(drop)
     }
 }

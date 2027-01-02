@@ -1,7 +1,7 @@
 //! 验证脚本和原生工具栏共用输入队列、画质、音频和选屏接口。
 use super::*;
 
-/// Moves the host's pointer to a few points and reports where it landed.
+/// 向 ctrl 发送多个归一化坐标，读取 metrics 中的实际落点并记录最大误差，不产生用户输入文本。
 async fn run_probe(ctrl: &CtrlTx, metrics: &SessionMetrics) {
     let points = [(0.1, 0.1), (0.5, 0.5), (0.9, 0.2), (0.25, 0.85), (0.999, 0.999)];
     let mut worst: f64 = 0.0;
@@ -34,12 +34,13 @@ async fn run_probe(ctrl: &CtrlTx, metrics: &SessionMetrics) {
     log!("probe worst error {worst:.2}% of the picture size");
 }
 
-/// Runs the lines of `--script` as they are appended (see `ViewerOptions::script`).
+/// 轮询 path 的新增完整行，使用 sh 分发控制并通过 frames 唤醒渲染；会话停止后结束。
 pub(super) async fn script_loop(sh: &Shared, frames: &FrameQueue, path: &std::path::Path) {
     let mut done = 0usize;
     while !sh.lifecycle.is_stopping() {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let Ok(text) = std::fs::read_to_string(path) else { continue };
+        // 文件尾可能只写入了半条命令，必须等换行符到达后才计入已处理行数。
         let lines: Vec<&str> = text.split_inclusive('\n').filter(|l| l.ends_with('\n')).collect();
         for line in lines.iter().skip(done) {
             script_line(sh, frames, line.trim()).await;
@@ -48,8 +49,9 @@ pub(super) async fn script_loop(sh: &Shared, frames: &FrameQueue, path: &std::pa
     }
 }
 
-/// `picture res auto|native|1440|1080|720`, `picture fps auto|N`, `picture mbps N`
-/// (0 = 自动), `picture sharp on|off`: as a click in the 画面 menu.
+/// 画质指令示例包括 `picture res auto|native|1440|1080|720`, `picture fps auto|N`, `picture mbps N`
+/// 码率为 0 时自动选择；用 `picture sharp on|off` 切换清晰模式，效果与画面菜单一致。
+// f 不含 picture 前缀；解析成功时调用与工具栏相同的设置入口，返回值只表示命令被识别。
 fn picture_line(f: &[&str]) -> bool {
     use crate::quality::{self, Res};
     let res = match f.get(1).copied() {
@@ -75,11 +77,14 @@ fn picture_line(f: &[&str]) -> bool {
     true
 }
 
+// 将单行指令转换成控制消息或本地窗口请求。路径和键码只在执行时使用，不写入动作日志。
 async fn script_line(sh: &Shared, frames: &FrameQueue, line: &str) {
     let f: Vec<&str> = line.split_whitespace().collect();
+    // 坐标输入限定在零到一，转换为协议使用的无符号十六位范围。
     let pos = |i: usize| f.get(i)?.parse::<f64>().ok().map(|v| (v.clamp(0.0, 1.0) * 65535.0).round() as u16);
     let pause = || tokio::time::sleep(Duration::from_millis(40));
     let command = f.first().copied();
+    // 在构造控制消息前拦截只读窗口的交互命令，公共控制出口还会再次检查权限。
     if sh.controls.ctrl.view_only && matches!(command, Some("move" | "click" | "keys" | "sas" | "probe" | "privacy")) {
         log!("script: input disabled in view-only session");
         return;
@@ -98,6 +103,7 @@ async fn script_line(sh: &Shared, frames: &FrameQueue, line: &str) {
             }
             _ => false,
         },
+        // 按十六进制扫描码依次按下，再逆序释放，保持组合键的修饰键顺序。
         Some("keys") => {
             let scans: Vec<u16> =
                 f[1..].iter().filter_map(|s| u16::from_str_radix(s.trim_start_matches("0x"), 16).ok()).collect();
@@ -112,16 +118,18 @@ async fn script_line(sh: &Shared, frames: &FrameQueue, line: &str) {
             !scans.is_empty()
         }
         Some("shot") if f.len() >= 2 => {
-            // The rest of the line, so the path may contain spaces.
+            // 保留指令之后的全部文本，允许截图路径包含空格。
             *sh.presentation.shot.lock().unwrap() = Some(PathBuf::from(line["shot".len()..].trim()));
             frames.wake();
             true
         }
+        // 先释放已按下的键，再请求远端发送安全注意序列。
         Some("sas") => {
             let _ = sh.controls.ctrl.send(Msg::ReleaseAll);
             let _ = sh.controls.ctrl.send(Msg::SendSas);
             true
         }
+        // 脚本的显示器编号从 1 开始，内部索引从 0 开始；固定显示器的分屏不响应切屏命令。
         Some("monitor") if !window::detached() => {
             use crate::keys::MonitorKey;
             let key = match f.get(1).copied() {
@@ -139,6 +147,7 @@ async fn script_line(sh: &Shared, frames: &FrameQueue, line: &str) {
             run_probe(&sh.controls.ctrl, &sh.metrics).await;
             true
         }
+        // 修改共享音频配置，后续由控制写任务发送，子窗口不接管主窗口的音频偏好。
         Some("audio") if !window::detached() && matches!(f.get(1).copied(), Some("on" | "off")) => {
             crate::audio::config::choose(|cfg| cfg.enabled = f[1] == "on");
             true
